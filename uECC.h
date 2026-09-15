@@ -40,11 +40,10 @@ faster somewhat faster, but increases the code size. */
 /* uECC_VLI_NATIVE_LITTLE_ENDIAN - If enabled (defined as nonzero), this will switch to native
 little-endian format for *all* arrays passed in and out of the public API. This includes public
 and private keys, shared secrets, signatures and message hashes.
-Using this switch reduces the amount of call stack memory used by uECC, since less intermediate
-translations are required.
-Note that this will *only* work on native little-endian processors and it will treat the uint8_t
-arrays passed into the public API as word arrays, therefore requiring the provided byte arrays
-to be word aligned on architectures that do not support unaligned accesses.
+This changes byte encoding only: all public buffers stay tightly packed, with no word padding
+or alignment requirement. Coordinates and signature components are encoded separately; message
+hash bytes represent the entire hash in little-endian order. Internal word arrays are distinct
+from these public byte buffers.
 IMPORTANT: Keys and signatures generated with uECC_VLI_NATIVE_LITTLE_ENDIAN=1 are incompatible
 with keys and signatures generated with uECC_VLI_NATIVE_LITTLE_ENDIAN=0; all parties must use
 the same endianness. */
@@ -166,9 +165,9 @@ Returns 1 if the key pair was generated successfully, 0 if an error occurred.
 int uECC_make_key(uint8_t *public_key, uint8_t *private_key, uECC_Curve curve);
 
 /* uECC_shared_secret() function.
-Compute a shared secret given your secret key and someone else's public key. If the public key
-is not from a trusted source and has not been previously verified, you should verify it first
-using uECC_valid_public_key().
+Compute a shared secret given your secret key and someone else's public key. The private key
+range and public point (coordinates, curve equation and non-infinity) are checked before
+multiplication. uECC_valid_public_key() is also available for separate validation.
 Note: It is recommended that you hash the result of uECC_shared_secret() before using it for
 symmetric encryption or HMAC.
 
@@ -313,14 +312,19 @@ typedef struct uECC_HashContext {
 } uECC_HashContext;
 
 /* uECC_sign_deterministic() function.
-Generate an ECDSA signature for a given hash value, using a deterministic algorithm
-(see RFC 6979). You do not need to set the RNG using uECC_set_rng() before calling
-this function; however, if the RNG is defined it will improve resistance to side-channel
-attacks.
+Generate an ECDSA signature using RFC 6979 nonce derivation. This differs from the older
+RFC-6979-like implementation, so the deterministic signature bytes may change. secp160r1
+retains its compact 20-byte signature components and retries an unrepresentable s.
+You do not need to set the RNG using uECC_set_rng() before calling this function;
+if configured, it provides blinding and any RNG failure aborts the operation. Blinding
+does not constitute a constant-time guarantee.
 
 Usage: Compute a hash of the data you wish to sign (SHA-2 is recommended) and pass it to
 this function along with your private key and a hash context. Note that the message_hash
-does not need to be computed with the same hash function used by hash_context.
+does not need to be computed with the same hash function used by hash_context. Hash-context
+callbacks always consume and produce canonical digest octets (not native-endian integers),
+including when uECC_VLI_NATIVE_LITTLE_ENDIAN is enabled. result_size must be nonzero and
+not exceed block_size.
 
 Inputs:
     private_key  - Your private key.

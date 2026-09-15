@@ -149,9 +149,12 @@ const uECC_word_t *uECC_curve_b(uECC_Curve curve);
 
 int uECC_valid_point(const uECC_word_t *point, uECC_Curve curve);
 
-/* Multiplies a point by a scalar. Points are represented by the X coordinate followed by
-   the Y coordinate in the same array, both coordinates are curve->num_words long. Note
-   that scalar must be curve->num_n_words long (NOT curve->num_words). */
+/* Multiplies a valid curve point by a scalar, using every bit of the order-sized
+   word array. Zero and multiples of the order produce infinity, encoded as all-zero X/Y.
+   The input point must be valid or infinity; this low-level API does not validate it.
+   Points are X followed by Y, each curve->num_words long. scalar must contain
+   curve->num_n_words words (NOT curve->num_words). result may overlap point or scalar.
+   The point-operation schedule is fixed; the underlying arithmetic is not CT-audited. */
 void uECC_point_mult(uECC_word_t *result,
                      const uECC_word_t *point,
                      const uECC_word_t *scalar,

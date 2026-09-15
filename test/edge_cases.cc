@@ -1,0 +1,1202 @@
+#include "main.hpp"
+#include "uECC.h"
+#include "uECC_vli.h"
+
+#include <cryptopp/eccrypto.h>
+#include <cryptopp/hmac.h>
+#include <cryptopp/integer.h>
+#include <cryptopp/nbtheory.h>
+#include <cryptopp/oids.h>
+#include <cryptopp/sha.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if !uECC_ENABLE_VLI_API
+#error "edge_cases.cc requires uECC_ENABLE_VLI_API=1 for both uECC.c and this test"
+#endif
+
+extern "C" int uECC_sign_with_k(const uint8_t *private_key,
+                                  const uint8_t *message_hash,
+                                  unsigned hash_size,
+                                  const uint8_t *k,
+                                  uint8_t *signature,
+                                  uECC_Curve curve);
+
+namespace {
+
+using CryptoPP::ASN1::secp160r1;
+using CryptoPP::ASN1::secp192r1;
+using CryptoPP::ASN1::secp224r1;
+using CryptoPP::ASN1::secp256k1;
+using CryptoPP::ASN1::secp256r1;
+using CryptoPP::DL_GroupParameters_EC;
+using CryptoPP::ECP;
+using CryptoPP::Integer;
+using CryptoPP::OID;
+using CryptoPP::SHA256;
+
+struct CurveCase {
+    const char *name;
+    uECC_Curve curve;
+    OID oid;
+};
+
+std::vector<CurveCase> EnabledCurves() {
+    std::vector<CurveCase> curves;
+#if uECC_SUPPORTS_secp160r1
+    curves.push_back({"secp160r1", uECC_secp160r1(), secp160r1()});
+#endif
+#if uECC_SUPPORTS_secp192r1
+    curves.push_back({"secp192r1", uECC_secp192r1(), secp192r1()});
+#endif
+#if uECC_SUPPORTS_secp224r1
+    curves.push_back({"secp224r1", uECC_secp224r1(), secp224r1()});
+#endif
+#if uECC_SUPPORTS_secp256r1
+    curves.push_back({"secp256r1", uECC_secp256r1(), secp256r1()});
+#endif
+#if uECC_SUPPORTS_secp256k1
+    curves.push_back({"secp256k1", uECC_secp256k1(), secp256k1()});
+#endif
+    return curves;
+}
+
+std::vector<uint8_t> Encode(const Integer &value, size_t size) {
+    std::vector<uint8_t> bytes(size);
+    value.Encode(bytes.data(), bytes.size());
+    return bytes;
+}
+
+std::vector<uint8_t> ApiComponent(std::vector<uint8_t> canonical_big_endian) {
+#if uECC_VLI_NATIVE_LITTLE_ENDIAN
+    std::reverse(canonical_big_endian.begin(), canonical_big_endian.end());
+#endif
+    return canonical_big_endian;
+}
+
+std::vector<uint8_t> ApiInteger(const Integer &value, size_t size) {
+    return ApiComponent(Encode(value, size));
+}
+
+Integer Decode(const uint8_t *bytes, size_t size) {
+    Integer value;
+    value.Decode(bytes, size, Integer::UNSIGNED);
+    return value;
+}
+
+Integer Decode(const std::vector<uint8_t> &bytes) {
+    return Decode(bytes.data(), bytes.size());
+}
+
+Integer DecodeApiComponent(const uint8_t *bytes, size_t size) {
+    std::vector<uint8_t> canonical(bytes, bytes + size);
+#if uECC_VLI_NATIVE_LITTLE_ENDIAN
+    std::reverse(canonical.begin(), canonical.end());
+#endif
+    return Decode(canonical);
+}
+
+std::vector<uint8_t> Hex(const char *text) {
+    const size_t length = std::strlen(text);
+    EXPECT_EQ(length % 2, 0u);
+    std::vector<uint8_t> bytes(length / 2);
+    auto nibble = [](char c) -> uint8_t {
+        if (c >= '0' && c <= '9') {
+            return static_cast<uint8_t>(c - '0');
+        }
+        if (c >= 'a' && c <= 'f') {
+            return static_cast<uint8_t>(c - 'a' + 10);
+        }
+        if (c >= 'A' && c <= 'F') {
+            return static_cast<uint8_t>(c - 'A' + 10);
+        }
+        ADD_FAILURE() << "invalid hex digit: " << c;
+        return 0;
+    };
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<uint8_t>((nibble(text[2 * i]) << 4) |
+                                        nibble(text[2 * i + 1]));
+    }
+    return bytes;
+}
+
+// uECC_sign_with_k applies bits2int to its nonce argument. For a non-byte-aligned
+// order (secp160r1 has 161 order bits), an integer therefore has to be encoded as
+// a left-aligned bit string to request that exact nonce from this test-only API.
+std::vector<uint8_t> EncodeBits2IntInput(const Integer &value,
+                                         unsigned bit_count,
+                                         size_t byte_count) {
+    const unsigned padding = static_cast<unsigned>(byte_count * 8) - bit_count;
+    return ApiComponent(Encode(value << padding, byte_count));
+}
+
+std::vector<uint8_t> PublicKeyBytes(const ECP::Point &point, size_t field_bytes) {
+    std::vector<uint8_t> result(2 * field_bytes);
+    point.x.Encode(result.data(), field_bytes);
+    point.y.Encode(result.data() + field_bytes, field_bytes);
+    return result;
+}
+
+std::vector<uint8_t> ApiPublicKeyBytes(const ECP::Point &point, size_t field_bytes) {
+    std::vector<uint8_t> result = PublicKeyBytes(point, field_bytes);
+#if uECC_VLI_NATIVE_LITTLE_ENDIAN
+    std::reverse(result.begin(), result.begin() + field_bytes);
+    std::reverse(result.begin() + field_bytes, result.end());
+#endif
+    return result;
+}
+
+struct ReferenceSignature {
+    Integer r;
+    Integer s;
+};
+
+ReferenceSignature CryptoPPSignature(const DL_GroupParameters_EC<ECP> &params,
+                                     const Integer &d,
+                                     const Integer &e,
+                                     const Integer &k) {
+    const Integer n = params.GetSubgroupOrder();
+    const ECP::Point R = params.ExponentiateBase(k);
+    const Integer r = R.x % n;
+    const Integer s = a_times_b_mod_c(k.InverseMod(n),
+                                      (e + a_times_b_mod_c(r, d, n)) % n,
+                                      n);
+    return {r, s};
+}
+
+bool CryptoPPVerify(const DL_GroupParameters_EC<ECP> &params,
+                    const ECP::Point &public_key,
+                    const Integer &e,
+                    const ReferenceSignature &signature) {
+    const Integer n = params.GetSubgroupOrder();
+    if (signature.r <= Integer::Zero() || signature.r >= n ||
+        signature.s <= Integer::Zero() || signature.s >= n) {
+        return false;
+    }
+    const Integer w = signature.s.InverseMod(n);
+    const ECP::Point point = params.CascadeExponentiate(
+        params.GetSubgroupGenerator(), a_times_b_mod_c(e, w, n),
+        public_key, a_times_b_mod_c(signature.r, w, n));
+    return !point.identity && point.x % n == signature.r;
+}
+
+std::vector<uint8_t> RawSignature(const ReferenceSignature &signature,
+                                  size_t field_bytes) {
+    std::vector<uint8_t> result(2 * field_bytes);
+    signature.r.Encode(result.data(), field_bytes);
+    signature.s.Encode(result.data() + field_bytes, field_bytes);
+#if uECC_VLI_NATIVE_LITTLE_ENDIAN
+    std::reverse(result.begin(), result.begin() + field_bytes);
+    std::reverse(result.begin() + field_bytes, result.end());
+#endif
+    return result;
+}
+
+std::vector<uECC_word_t> NativeScalar(const Integer &value, uECC_Curve curve) {
+    const unsigned word_count = uECC_curve_num_n_words(curve);
+    const unsigned byte_count = uECC_curve_num_n_bytes(curve);
+    std::vector<uECC_word_t> result(word_count);
+    const std::vector<uint8_t> bytes = Encode(value, byte_count);
+    uECC_vli_bytesToNative(result.data(), bytes.data(), bytes.size());
+    return result;
+}
+
+std::vector<uint8_t> NativePointBytes(const uECC_word_t *point,
+                                      uECC_Curve curve) {
+    const unsigned word_count = uECC_curve_num_words(curve);
+    const unsigned field_bytes = uECC_curve_num_bytes(curve);
+    std::vector<uint8_t> result(2 * field_bytes);
+    uECC_vli_nativeToBytes(result.data(), field_bytes, point);
+    uECC_vli_nativeToBytes(result.data() + field_bytes, field_bytes,
+                           point + word_count);
+    return result;
+}
+
+bool IsNativeInfinity(const uECC_word_t *point, uECC_Curve curve) {
+    return std::all_of(point, point + 2 * uECC_curve_num_words(curve),
+                       [](uECC_word_t word) { return word == 0; });
+}
+
+class ScopedRng {
+public:
+    explicit ScopedRng(uECC_RNG_Function replacement)
+        : saved_(uECC_get_rng()) {
+        uECC_set_rng(replacement);
+    }
+
+    ~ScopedRng() {
+        uECC_set_rng(saved_);
+    }
+
+    ScopedRng(const ScopedRng &) = delete;
+    ScopedRng &operator=(const ScopedRng &) = delete;
+
+private:
+    uECC_RNG_Function saved_;
+};
+
+int FailingRng(uint8_t *, unsigned) {
+    return 0;
+}
+
+struct CryptoPPSha256Context {
+    uECC_HashContext uecc;
+    SHA256 hash;
+    std::array<uint8_t, 2 * SHA256::DIGESTSIZE + SHA256::BLOCKSIZE> tmp;
+
+    CryptoPPSha256Context()
+        : uecc{&Init, &Update, &Finish, SHA256::BLOCKSIZE,
+               SHA256::DIGESTSIZE, tmp.data()} {}
+
+    static CryptoPPSha256Context *Self(const uECC_HashContext *base) {
+        return const_cast<CryptoPPSha256Context *>(
+            reinterpret_cast<const CryptoPPSha256Context *>(base));
+    }
+
+    static void Init(const uECC_HashContext *base) {
+        Self(base)->hash.Restart();
+    }
+
+    static void Update(const uECC_HashContext *base,
+                       const uint8_t *data,
+                       unsigned size) {
+        Self(base)->hash.Update(data, size);
+    }
+
+    static void Finish(const uECC_HashContext *base, uint8_t *result) {
+        Self(base)->hash.Final(result);
+    }
+};
+
+Integer FindEncodableMessageRepresentative(
+    const DL_GroupParameters_EC<ECP> &params,
+    const Integer &d,
+    const Integer &k,
+    size_t signature_component_bytes) {
+    const Integer limit = Integer::Power2(static_cast<unsigned>(8 * signature_component_bytes));
+    for (unsigned candidate = 1; candidate < 4096; ++candidate) {
+        const ReferenceSignature signature =
+            CryptoPPSignature(params, d, Integer(candidate), k);
+        if (signature.s > Integer::Zero() && signature.s < limit) {
+            return Integer(candidate);
+        }
+    }
+    ADD_FAILURE() << "could not find an encodable message representative";
+    return Integer::One();
+}
+
+Integer Bits2IntCanonical(const std::vector<uint8_t> &bits, unsigned qlen) {
+    const size_t take = std::min(bits.size(), static_cast<size_t>((qlen + 7) / 8));
+    Integer value = Decode(bits.data(), take);
+    if (take * 8 > qlen) {
+        value >>= static_cast<unsigned>(take * 8 - qlen);
+    }
+    return value;
+}
+
+std::vector<uint8_t> HmacSha256(const std::vector<uint8_t> &key,
+                                const std::vector<uint8_t> &data) {
+    CryptoPP::HMAC<SHA256> hmac(key.data(), key.size());
+    std::vector<uint8_t> result(SHA256::DIGESTSIZE);
+    hmac.CalculateDigest(result.data(), data.data(), data.size());
+    return result;
+}
+
+void Append(std::vector<uint8_t> &destination,
+            const std::vector<uint8_t> &source) {
+    destination.insert(destination.end(), source.begin(), source.end());
+}
+
+class Rfc6979Sha256 {
+public:
+    Rfc6979Sha256(const Integer &private_key,
+                  const std::vector<uint8_t> &message_hash,
+                  const Integer &order,
+                  unsigned order_bits)
+        : order_(order), order_bits_(order_bits),
+          order_bytes_((order_bits + 7) / 8),
+          K_(SHA256::DIGESTSIZE, 0x00), V_(SHA256::DIGESTSIZE, 0x01) {
+        const std::vector<uint8_t> x = Encode(private_key, order_bytes_);
+        Integer z = Bits2IntCanonical(message_hash, order_bits_);
+        if (z >= order_) {
+            z -= order_;
+        }
+        const std::vector<uint8_t> h1 = Encode(z, order_bytes_);
+
+        std::vector<uint8_t> seed = V_;
+        seed.push_back(0x00);
+        Append(seed, x);
+        Append(seed, h1);
+        K_ = HmacSha256(K_, seed);
+        V_ = HmacSha256(K_, V_);
+
+        seed = V_;
+        seed.push_back(0x01);
+        Append(seed, x);
+        Append(seed, h1);
+        K_ = HmacSha256(K_, seed);
+        V_ = HmacSha256(K_, V_);
+    }
+
+    Integer NextCandidate() {
+        for (;;) {
+            std::vector<uint8_t> T;
+            while (T.size() < order_bytes_) {
+                V_ = HmacSha256(K_, V_);
+                Append(T, V_);
+            }
+            T.resize(order_bytes_);
+            const Integer candidate = Bits2IntCanonical(T, order_bits_);
+            if (candidate > Integer::Zero() && candidate < order_) {
+                return candidate;
+            }
+            RejectCandidate();
+        }
+    }
+
+    void RejectCandidate() {
+        std::vector<uint8_t> data = V_;
+        data.push_back(0x00);
+        K_ = HmacSha256(K_, data);
+        V_ = HmacSha256(K_, V_);
+    }
+
+private:
+    Integer order_;
+    unsigned order_bits_;
+    size_t order_bytes_;
+    std::vector<uint8_t> K_;
+    std::vector<uint8_t> V_;
+};
+
+ReferenceSignature Rfc6979Reference(
+    const DL_GroupParameters_EC<ECP> &params,
+    const Integer &private_key,
+    const std::vector<uint8_t> &canonical_hash,
+    unsigned order_bits,
+    size_t signature_component_bytes) {
+    const Integer n = params.GetSubgroupOrder();
+    const Integer e = Bits2IntCanonical(canonical_hash, order_bits) % n;
+    const Integer component_limit = Integer::Power2(
+        static_cast<unsigned>(8 * signature_component_bytes));
+    Rfc6979Sha256 generator(private_key, canonical_hash, n, order_bits);
+    for (unsigned tries = 0; tries < 64; ++tries) {
+        const Integer k = generator.NextCandidate();
+        const ReferenceSignature signature =
+            CryptoPPSignature(params, private_key, e, k);
+        if (signature.r > Integer::Zero() && signature.s > Integer::Zero() &&
+            signature.r < component_limit && signature.s < component_limit) {
+            return signature;
+        }
+        generator.RejectCandidate();
+    }
+    ADD_FAILURE() << "RFC 6979 reference exhausted retries";
+    return {Integer::One(), Integer::One()};
+}
+
+class CanaryBuffer {
+public:
+    explicit CanaryBuffer(size_t payload_size, uint8_t fill = 0xA5)
+        : storage_(payload_size + 48, kCanary), payload_size_(payload_size) {
+        offset_ = 16;
+        if (alignof(uECC_word_t) > 1) {
+            while ((reinterpret_cast<uintptr_t>(storage_.data() + offset_) %
+                    alignof(uECC_word_t)) == 0) {
+                ++offset_;
+            }
+        }
+        std::fill(data(), data() + payload_size_, fill);
+    }
+
+    uint8_t *data() { return storage_.data() + offset_; }
+    const uint8_t *data() const { return storage_.data() + offset_; }
+    size_t size() const { return payload_size_; }
+
+    void Assign(const std::vector<uint8_t> &value) {
+        ASSERT_EQ(value.size(), payload_size_);
+        std::copy(value.begin(), value.end(), data());
+    }
+
+    std::vector<uint8_t> Payload() const {
+        return std::vector<uint8_t>(data(), data() + payload_size_);
+    }
+
+    void ExpectCanaries() const {
+        for (size_t i = 0; i < offset_; ++i) {
+            EXPECT_EQ(storage_[i], kCanary) << "prefix offset=" << i;
+        }
+        for (size_t i = offset_ + payload_size_; i < storage_.size(); ++i) {
+            EXPECT_EQ(storage_[i], kCanary) << "suffix offset=" << i;
+        }
+    }
+
+private:
+    static constexpr uint8_t kCanary = 0xD3;
+    std::vector<uint8_t> storage_;
+    size_t payload_size_;
+    size_t offset_ = 0;
+};
+
+int OneRng(uint8_t *destination, unsigned size) {
+    // RNG fills the internal native word array, not the public API encoding.
+    const uECC_word_t one = 1;
+    std::memset(destination, 0, size);
+    std::memcpy(destination, &one, std::min<size_t>(size, sizeof(one)));
+    return 1;
+}
+
+unsigned g_fail_once_rng_calls = 0;
+unsigned g_fail_once_rng_failure_call = 1;
+
+int FailOnceThenOneRng(uint8_t *destination, unsigned size) {
+    ++g_fail_once_rng_calls;
+    if (g_fail_once_rng_calls == g_fail_once_rng_failure_call) {
+        return 0;
+    }
+    return OneRng(destination, size);
+}
+
+std::vector<uECC_word_t> NativePoint(const ECP::Point &point, uECC_Curve curve) {
+    const unsigned words = uECC_curve_num_words(curve);
+    const unsigned bytes = uECC_curve_num_bytes(curve);
+    const std::vector<uint8_t> canonical = PublicKeyBytes(point, bytes);
+    std::vector<uECC_word_t> result(2 * words);
+    uECC_vli_bytesToNative(result.data(), canonical.data(), bytes);
+    uECC_vli_bytesToNative(result.data() + words, canonical.data() + bytes, bytes);
+    return result;
+}
+
+}  // namespace
+
+TEST(EdgeCases, Secp256r1GeneratorAndNegativeGeneratorVerifyK7E1) {
+#if uECC_SUPPORTS_secp256r1
+    DL_GroupParameters_EC<ECP> params;
+    params.Initialize(secp256r1());
+    const Integer n = params.GetSubgroupOrder();
+    const Integer e = Integer::One();
+    const Integer k(7);
+    const size_t field_bytes = uECC_curve_num_bytes(uECC_secp256r1());
+    const size_t hash_bytes = uECC_curve_num_n_bytes(uECC_secp256r1());
+    const std::vector<uint8_t> hash =
+        EncodeBits2IntInput(e, uECC_curve_num_n_bits(uECC_secp256r1()), hash_bytes);
+
+    for (const auto &entry : std::vector<std::pair<const char *, Integer>>{
+             {"Q=G", Integer::One()}, {"Q=-G", n - 1}}) {
+        const ECP::Point public_point = params.ExponentiateBase(entry.second);
+        ReferenceSignature signature =
+            CryptoPPSignature(params, entry.second, e, k);
+        ASSERT_TRUE(CryptoPPVerify(params, public_point, e, signature)) << entry.first;
+        if (signature.s > n / 2) {
+            signature.s = n - signature.s;
+        }
+        ASSERT_TRUE(CryptoPPVerify(params, public_point, e, signature)) << entry.first;
+
+        const std::vector<uint8_t> public_key =
+            ApiPublicKeyBytes(public_point, field_bytes);
+        const std::vector<uint8_t> raw = RawSignature(signature, field_bytes);
+        EXPECT_EQ(uECC_verify(public_key.data(), hash.data(), hash.size(), raw.data(),
+                              uECC_secp256r1()),
+                  1)
+            << entry.first;
+    }
+#else
+    GTEST_SKIP() << "secp256r1 is disabled";
+#endif
+}
+
+TEST(EdgeCases, ExternalCryptoPPSignaturesCoverExtremeKeysAndNonces) {
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        const std::array<Integer, 3> private_keys = {
+            Integer::One(), n - 1, n - 2};
+        const std::array<Integer, 5> nonces = {
+            Integer::One(), Integer(2), Integer(7), n - 2, n - 1};
+
+        for (size_t di = 0; di < private_keys.size(); ++di) {
+            const Integer &d = private_keys[di];
+            const ECP::Point public_point = params.ExponentiateBase(d);
+            const std::vector<uint8_t> public_key =
+                ApiPublicKeyBytes(public_point, field_bytes);
+            ASSERT_EQ(uECC_valid_public_key(public_key.data(), curve_case.curve), 1)
+                << "d index=" << di;
+
+            for (size_t ki = 0; ki < nonces.size(); ++ki) {
+                const Integer e(static_cast<unsigned long>(1 + di * 17 + ki * 29));
+                ReferenceSignature signature =
+                    CryptoPPSignature(params, d, e, nonces[ki]);
+                ASSERT_NE(signature.r, Integer::Zero()) << "k index=" << ki;
+                ASSERT_NE(signature.s, Integer::Zero()) << "k index=" << ki;
+                if (signature.s > n / 2) {
+                    signature.s = n - signature.s;
+                }
+                ASSERT_TRUE(CryptoPPVerify(params, public_point, e, signature))
+                    << "d index=" << di << " k index=" << ki;
+
+                const std::vector<uint8_t> hash =
+                    EncodeBits2IntInput(e, order_bits, order_bytes);
+                const std::vector<uint8_t> raw =
+                    RawSignature(signature, field_bytes);
+                EXPECT_EQ(uECC_verify(public_key.data(), hash.data(), hash.size(),
+                                      raw.data(), curve_case.curve),
+                          1)
+                    << "d index=" << di << " k index=" << ki;
+            }
+        }
+    }
+}
+
+TEST(EdgeCases, VliPointMultiplicationBoundariesAndInPlaceAliasMatchCryptoPP) {
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned point_words = 2 * uECC_curve_num_words(curve_case.curve);
+        const std::array<std::pair<const char *, Integer>, 5> scalars = {{
+            {"0", Integer::Zero()},
+            {"1", Integer::One()},
+            {"n-1", n - 1},
+            {"n", n},
+            {"n+1", n + 1},
+        }};
+
+        for (const auto &entry : scalars) {
+            SCOPED_TRACE(entry.first);
+            const std::vector<uECC_word_t> scalar =
+                NativeScalar(entry.second, curve_case.curve);
+            const Integer reduced = entry.second % n;
+
+            std::vector<uECC_word_t> result(point_words, ~uECC_word_t(0));
+            uECC_point_mult(result.data(), uECC_curve_G(curve_case.curve),
+                            scalar.data(), curve_case.curve);
+
+            std::vector<uECC_word_t> alias(uECC_curve_G(curve_case.curve),
+                                           uECC_curve_G(curve_case.curve) + point_words);
+            uECC_point_mult(alias.data(), alias.data(), scalar.data(), curve_case.curve);
+
+            if (reduced.IsZero()) {
+                EXPECT_TRUE(IsNativeInfinity(result.data(), curve_case.curve));
+                EXPECT_TRUE(IsNativeInfinity(alias.data(), curve_case.curve));
+            } else {
+                const ECP::Point expected = params.ExponentiateBase(reduced);
+                const std::vector<uint8_t> expected_bytes = PublicKeyBytes(
+                    expected, uECC_curve_num_bytes(curve_case.curve));
+                EXPECT_EQ(NativePointBytes(result.data(), curve_case.curve), expected_bytes);
+                EXPECT_EQ(NativePointBytes(alias.data(), curve_case.curve), expected_bytes);
+            }
+        }
+    }
+}
+
+TEST(EdgeCases, CompactApiUnalignedBuffersPreserveCanariesAndMatchCryptoPP) {
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        ScopedRng fixed_rng(&OneRng);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t public_bytes = 2 * field_bytes;
+        const Integer d(7);
+        const Integer peer_d(11);
+        const ECP::Point public_point = params.ExponentiateBase(d);
+        const ECP::Point peer_point = params.ExponentiateBase(peer_d);
+        const std::vector<uint8_t> private_api = ApiInteger(d, order_bytes);
+        const std::vector<uint8_t> public_api =
+            ApiPublicKeyBytes(public_point, field_bytes);
+        const std::vector<uint8_t> peer_api =
+            ApiPublicKeyBytes(peer_point, field_bytes);
+
+        CanaryBuffer made_public(public_bytes);
+        CanaryBuffer made_private(order_bytes);
+#if uECC_WORD_SIZE > 1
+        EXPECT_NE(reinterpret_cast<uintptr_t>(made_public.data()) % alignof(uECC_word_t),
+                  0u);
+        EXPECT_NE(reinterpret_cast<uintptr_t>(made_private.data()) % alignof(uECC_word_t),
+                  0u);
+#endif
+        ASSERT_EQ(uECC_make_key(made_public.data(), made_private.data(),
+                                curve_case.curve),
+                  1);
+        made_public.ExpectCanaries();
+        made_private.ExpectCanaries();
+        EXPECT_EQ(made_private.Payload(), ApiInteger(Integer::One(), order_bytes));
+        EXPECT_EQ(made_public.Payload(), ApiPublicKeyBytes(
+                                               params.GetSubgroupGenerator(), field_bytes));
+
+        CanaryBuffer compute_private(order_bytes);
+        CanaryBuffer computed_public(public_bytes);
+        compute_private.Assign(private_api);
+        ASSERT_EQ(uECC_compute_public_key(compute_private.data(), computed_public.data(),
+                                          curve_case.curve),
+                  1);
+        compute_private.ExpectCanaries();
+        computed_public.ExpectCanaries();
+        EXPECT_EQ(compute_private.Payload(), private_api);
+        EXPECT_EQ(computed_public.Payload(), public_api);
+
+        CanaryBuffer valid_public(public_bytes);
+        valid_public.Assign(public_api);
+        EXPECT_EQ(uECC_valid_public_key(valid_public.data(), curve_case.curve), 1);
+        valid_public.ExpectCanaries();
+        EXPECT_EQ(valid_public.Payload(), public_api);
+
+        CanaryBuffer shared_peer(public_bytes);
+        CanaryBuffer shared_private(order_bytes);
+        CanaryBuffer shared_secret(field_bytes);
+        shared_peer.Assign(peer_api);
+        shared_private.Assign(private_api);
+        ASSERT_EQ(uECC_shared_secret(shared_peer.data(), shared_private.data(),
+                                     shared_secret.data(), curve_case.curve),
+                  1);
+        shared_peer.ExpectCanaries();
+        shared_private.ExpectCanaries();
+        shared_secret.ExpectCanaries();
+        EXPECT_EQ(shared_peer.Payload(), peer_api);
+        EXPECT_EQ(shared_private.Payload(), private_api);
+        const ECP::Point shared_point = params.GetCurve().Multiply(d, peer_point);
+        EXPECT_EQ(shared_secret.Payload(), ApiInteger(shared_point.x, field_bytes));
+
+        const Integer e = FindEncodableMessageRepresentative(
+            params, d, Integer::One(), field_bytes);
+        const std::vector<uint8_t> hash_api =
+            EncodeBits2IntInput(e, order_bits, order_bytes);
+        const ReferenceSignature expected_signature =
+            CryptoPPSignature(params, d, e, Integer::One());
+        const std::vector<uint8_t> expected_signature_api =
+            RawSignature(expected_signature, field_bytes);
+        CanaryBuffer sign_private(order_bytes);
+        CanaryBuffer sign_hash(order_bytes);
+        CanaryBuffer signature(2 * field_bytes);
+        sign_private.Assign(private_api);
+        sign_hash.Assign(hash_api);
+        ASSERT_EQ(uECC_sign(sign_private.data(), sign_hash.data(), sign_hash.size(),
+                            signature.data(), curve_case.curve),
+                  1);
+        sign_private.ExpectCanaries();
+        sign_hash.ExpectCanaries();
+        signature.ExpectCanaries();
+        EXPECT_EQ(sign_private.Payload(), private_api);
+        EXPECT_EQ(sign_hash.Payload(), hash_api);
+        EXPECT_EQ(signature.Payload(), expected_signature_api);
+
+        CanaryBuffer verify_public(public_bytes);
+        CanaryBuffer verify_hash(order_bytes);
+        CanaryBuffer verify_signature(2 * field_bytes);
+        verify_public.Assign(public_api);
+        verify_hash.Assign(hash_api);
+        verify_signature.Assign(expected_signature_api);
+        EXPECT_EQ(uECC_verify(verify_public.data(), verify_hash.data(), verify_hash.size(),
+                              verify_signature.data(), curve_case.curve),
+                  1);
+        verify_public.ExpectCanaries();
+        verify_hash.ExpectCanaries();
+        verify_signature.ExpectCanaries();
+        EXPECT_EQ(verify_public.Payload(), public_api);
+        EXPECT_EQ(verify_hash.Payload(), hash_api);
+        EXPECT_EQ(verify_signature.Payload(), expected_signature_api);
+
+#if uECC_SUPPORT_COMPRESSED_POINT
+        CanaryBuffer compress_public(public_bytes);
+        CanaryBuffer compressed(field_bytes + 1);
+        compress_public.Assign(public_api);
+        uECC_compress(compress_public.data(), compressed.data(), curve_case.curve);
+        compress_public.ExpectCanaries();
+        compressed.ExpectCanaries();
+        EXPECT_EQ(compress_public.Payload(), public_api);
+        std::vector<uint8_t> expected_compressed(field_bytes + 1);
+        expected_compressed[0] = static_cast<uint8_t>(2 + public_point.y.IsOdd());
+        std::copy(public_api.begin(), public_api.begin() + field_bytes,
+                  expected_compressed.begin() + 1);
+        EXPECT_EQ(compressed.Payload(), expected_compressed);
+
+        CanaryBuffer compressed_input(field_bytes + 1);
+        CanaryBuffer decompressed(public_bytes);
+        compressed_input.Assign(expected_compressed);
+        uECC_decompress(compressed_input.data(), decompressed.data(), curve_case.curve);
+        compressed_input.ExpectCanaries();
+        decompressed.ExpectCanaries();
+        EXPECT_EQ(compressed_input.Payload(), expected_compressed);
+        EXPECT_EQ(decompressed.Payload(), public_api);
+#endif
+
+        EXPECT_GT(n, d);
+    }
+}
+
+TEST(EdgeCases, VliPseudoRandomPointMultiplicationUsesBigEndianExports) {
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned point_words = 2 * uECC_curve_num_words(curve_case.curve);
+        const unsigned scalar_words = uECC_curve_num_n_words(curve_case.curve);
+        const uECC_word_t canary = ~uECC_word_t(0) - 0x35;
+
+        for (unsigned round = 0; round < 12; ++round) {
+            SCOPED_TRACE(round);
+            std::array<uint8_t, SHA256::DIGESTSIZE> base_digest{};
+            std::array<uint8_t, SHA256::DIGESTSIZE> scalar_digest{};
+            const std::string base_seed = std::string(curve_case.name) + "-base-" +
+                                          std::to_string(round);
+            const std::string scalar_seed = std::string(curve_case.name) + "-scalar-" +
+                                            std::to_string(round);
+            SHA256().CalculateDigest(
+                base_digest.data(),
+                reinterpret_cast<const uint8_t *>(base_seed.data()), base_seed.size());
+            SHA256().CalculateDigest(
+                scalar_digest.data(),
+                reinterpret_cast<const uint8_t *>(scalar_seed.data()), scalar_seed.size());
+            const Integer base_scalar =
+                (Decode(base_digest.data(), base_digest.size()) % (n - 1)) + 1;
+            const Integer scalar_value =
+                (Decode(scalar_digest.data(), scalar_digest.size()) % (n - 1)) + 1;
+            const ECP::Point input_point = params.ExponentiateBase(base_scalar);
+            const ECP::Point expected =
+                params.GetCurve().Multiply(scalar_value, input_point);
+            const std::vector<uECC_word_t> native_point =
+                NativePoint(input_point, curve_case.curve);
+            const std::vector<uECC_word_t> native_scalar =
+                NativeScalar(scalar_value, curve_case.curve);
+
+            std::vector<uECC_word_t> point(point_words + 2, canary);
+            std::vector<uECC_word_t> scalar(scalar_words + 2, canary);
+            std::vector<uECC_word_t> result(point_words + 2, canary);
+            std::copy(native_point.begin(), native_point.end(), point.begin() + 1);
+            std::copy(native_scalar.begin(), native_scalar.end(), scalar.begin() + 1);
+            uECC_point_mult(result.data() + 1, point.data() + 1, scalar.data() + 1,
+                            curve_case.curve);
+
+            EXPECT_EQ(point.front(), canary);
+            EXPECT_EQ(point.back(), canary);
+            EXPECT_EQ(scalar.front(), canary);
+            EXPECT_EQ(scalar.back(), canary);
+            EXPECT_EQ(result.front(), canary);
+            EXPECT_EQ(result.back(), canary);
+            EXPECT_EQ(NativePointBytes(result.data() + 1, curve_case.curve),
+                      PublicKeyBytes(expected,
+                                     uECC_curve_num_bytes(curve_case.curve)));
+        }
+    }
+}
+
+TEST(EdgeCases, Secp256r1ValidXZeroPointWorksAcrossCompactAndVliApis) {
+#if uECC_SUPPORTS_secp256r1
+    const uECC_Curve curve = uECC_secp256r1();
+    DL_GroupParameters_EC<ECP> params;
+    params.Initialize(secp256r1());
+    const ECP &ec = params.GetCurve();
+    const Integer y = CryptoPP::ModularSquareRoot(ec.GetB(), ec.FieldSize());
+    const ECP::Point point(Integer::Zero(), y);
+    ASSERT_TRUE(ec.VerifyPoint(point));
+    ASSERT_EQ((y * y) % ec.FieldSize(), ec.GetB());
+
+    const size_t field_bytes = uECC_curve_num_bytes(curve);
+    const size_t public_bytes = 2 * field_bytes;
+    const std::vector<uint8_t> public_api = ApiPublicKeyBytes(point, field_bytes);
+    CanaryBuffer public_input(public_bytes);
+    public_input.Assign(public_api);
+    EXPECT_EQ(uECC_valid_public_key(public_input.data(), curve), 1);
+    public_input.ExpectCanaries();
+
+    const Integer d(7);
+    const std::vector<uint8_t> private_api =
+        ApiInteger(d, uECC_curve_num_n_bytes(curve));
+    CanaryBuffer shared_public(public_bytes);
+    CanaryBuffer shared_private(private_api.size());
+    CanaryBuffer shared_secret(field_bytes);
+    shared_public.Assign(public_api);
+    shared_private.Assign(private_api);
+    {
+        ScopedRng no_blinding_rng(nullptr);
+        ASSERT_EQ(uECC_shared_secret(shared_public.data(), shared_private.data(),
+                                     shared_secret.data(), curve),
+                  1);
+    }
+    const ECP::Point expected_shared = ec.Multiply(d, point);
+    EXPECT_EQ(shared_secret.Payload(), ApiInteger(expected_shared.x, field_bytes));
+    shared_public.ExpectCanaries();
+    shared_private.ExpectCanaries();
+    shared_secret.ExpectCanaries();
+
+#if uECC_SUPPORT_COMPRESSED_POINT
+    CanaryBuffer compressed(field_bytes + 1);
+    uECC_compress(public_input.data(), compressed.data(), curve);
+    CanaryBuffer decompressed(public_bytes);
+    uECC_decompress(compressed.data(), decompressed.data(), curve);
+    compressed.ExpectCanaries();
+    decompressed.ExpectCanaries();
+    EXPECT_EQ(decompressed.Payload(), public_api);
+#endif
+
+    const std::vector<uECC_word_t> native_point = NativePoint(point, curve);
+    const std::vector<uECC_word_t> scalar = NativeScalar(d, curve);
+    std::vector<uECC_word_t> result(2 * uECC_curve_num_words(curve));
+    uECC_point_mult(result.data(), native_point.data(), scalar.data(), curve);
+    EXPECT_EQ(NativePointBytes(result.data(), curve),
+              PublicKeyBytes(expected_shared, field_bytes));
+#else
+    GTEST_SKIP() << "secp256r1 is disabled";
+#endif
+}
+
+TEST(EdgeCases, SignWithKMatchesCryptoPPForExtremePrivateKeys) {
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        ScopedRng no_blinding_rng(nullptr);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        const std::array<Integer, 3> private_keys = {
+            Integer::One(), n - 1, n - 2};
+        const std::array<Integer, 3> nonces = {
+            Integer::One(), Integer(7), n - 1};
+
+        for (size_t di = 0; di < private_keys.size(); ++di) {
+            const std::vector<uint8_t> private_key =
+                ApiInteger(private_keys[di], order_bytes);
+            for (size_t ki = 0; ki < nonces.size(); ++ki) {
+                const Integer e = FindEncodableMessageRepresentative(
+                    params, private_keys[di], nonces[ki], field_bytes);
+                const ReferenceSignature expected =
+                    CryptoPPSignature(params, private_keys[di], e, nonces[ki]);
+                ASSERT_GT(expected.r, Integer::Zero());
+                ASSERT_LT(expected.r, n);
+                ASSERT_GT(expected.s, Integer::Zero());
+                ASSERT_LT(expected.s, n);
+                ASSERT_LT(expected.s, Integer::Power2(static_cast<unsigned>(8 * field_bytes)));
+
+                const std::vector<uint8_t> hash =
+                    EncodeBits2IntInput(e, order_bits, order_bytes);
+                const std::vector<uint8_t> nonce =
+                    EncodeBits2IntInput(nonces[ki], order_bits, order_bytes);
+                std::vector<uint8_t> signature(2 * field_bytes, 0xA5);
+                ASSERT_EQ(uECC_sign_with_k(private_key.data(), hash.data(), hash.size(),
+                                           nonce.data(), signature.data(), curve_case.curve),
+                          1)
+                    << "d index=" << di << " k index=" << ki;
+                EXPECT_EQ(DecodeApiComponent(signature.data(), field_bytes), expected.r);
+                EXPECT_EQ(DecodeApiComponent(signature.data() + field_bytes, field_bytes),
+                          expected.s);
+            }
+        }
+    }
+}
+
+TEST(EdgeCases, SignWithKRejectsZeroSInvalidPrivateKeysAndNonceBoundaries) {
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        ScopedRng no_blinding_rng(nullptr);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        const Integer d = Integer::One();
+        const Integer k(7);
+        const ReferenceSignature base =
+            CryptoPPSignature(params, d, Integer::One(), k);
+        const Integer zero_s_e = (n - base.r) % n;
+        const std::vector<uint8_t> private_one = ApiInteger(d, order_bytes);
+        const std::vector<uint8_t> private_zero(order_bytes, 0);
+        const std::vector<uint8_t> private_n = ApiInteger(n, order_bytes);
+        const std::vector<uint8_t> hash_one =
+            EncodeBits2IntInput(Integer::One(), order_bits, order_bytes);
+        const std::vector<uint8_t> hash_zero_s =
+            EncodeBits2IntInput(zero_s_e, order_bits, order_bytes);
+        const std::vector<uint8_t> nonce_k =
+            EncodeBits2IntInput(k, order_bits, order_bytes);
+        std::vector<uint8_t> signature(2 * field_bytes, 0xA5);
+
+        EXPECT_EQ(uECC_sign_with_k(private_one.data(), hash_zero_s.data(),
+                                   hash_zero_s.size(), nonce_k.data(), signature.data(),
+                                   curve_case.curve),
+                  0)
+            << "ECDSA requires retry when s == 0";
+        EXPECT_EQ(uECC_sign_with_k(private_zero.data(), hash_one.data(), hash_one.size(),
+                                   nonce_k.data(), signature.data(), curve_case.curve),
+                  0);
+        EXPECT_EQ(uECC_sign_with_k(private_n.data(), hash_one.data(), hash_one.size(),
+                                   nonce_k.data(), signature.data(), curve_case.curve),
+                  0);
+
+        // Boundary contract for this test-only entry point: the input bit string names an
+        // exact nonce, so n and n+1 must be rejected rather than silently reduced modulo n.
+        const std::array<std::pair<const char *, Integer>, 5> nonce_boundaries = {{
+            {"0", Integer::Zero()},
+            {"1", Integer::One()},
+            {"n-1", n - 1},
+            {"n", n},
+            {"n+1", n + 1},
+        }};
+        for (const auto &entry : nonce_boundaries) {
+            SCOPED_TRACE(entry.first);
+            const std::vector<uint8_t> nonce =
+                EncodeBits2IntInput(entry.second, order_bits, order_bytes);
+            const int expected =
+                (entry.second > Integer::Zero() && entry.second < n) ? 1 : 0;
+            const Integer boundary_e = expected
+                ? FindEncodableMessageRepresentative(params, d, entry.second, field_bytes)
+                : Integer::One();
+            const std::vector<uint8_t> boundary_hash =
+                EncodeBits2IntInput(boundary_e, order_bits, order_bytes);
+            EXPECT_EQ(uECC_sign_with_k(private_one.data(), boundary_hash.data(),
+                                       boundary_hash.size(), nonce.data(), signature.data(),
+                                       curve_case.curve),
+                      expected);
+            if (expected == 1) {
+                const Integer r = DecodeApiComponent(signature.data(), field_bytes);
+                const Integer s = DecodeApiComponent(signature.data() + field_bytes,
+                                                     field_bytes);
+                EXPECT_GT(r, Integer::Zero());
+                EXPECT_LT(r, n);
+                EXPECT_GT(s, Integer::Zero());
+                EXPECT_LT(s, n);
+            }
+        }
+    }
+}
+
+TEST(EdgeCases, Rfc6979P256Sha256SampleMatchesKnownSignature) {
+#if uECC_SUPPORTS_secp256r1
+    const std::vector<uint8_t> private_key_canonical = Hex(
+        "C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721");
+    const std::vector<uint8_t> private_key = ApiComponent(private_key_canonical);
+    const std::vector<uint8_t> expected_r = Hex(
+        "EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716");
+    const std::vector<uint8_t> expected_s = Hex(
+        "F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8");
+    const char message[] = "sample";
+    std::array<uint8_t, SHA256::DIGESTSIZE> digest{};
+    SHA256().CalculateDigest(digest.data(),
+                             reinterpret_cast<const uint8_t *>(message),
+                             sizeof(message) - 1);
+    const std::vector<uint8_t> api_digest =
+        ApiComponent(std::vector<uint8_t>(digest.begin(), digest.end()));
+    CryptoPPSha256Context hash_context;
+    std::array<uint8_t, 64> signature{};
+
+    {
+        ScopedRng no_blinding_rng(nullptr);
+        ASSERT_EQ(uECC_sign_deterministic(private_key.data(), api_digest.data(),
+                                          api_digest.size(),
+                                          &hash_context.uecc, signature.data(),
+                                          uECC_secp256r1()),
+                  1);
+    }
+    EXPECT_EQ(DecodeApiComponent(signature.data(), 32), Decode(expected_r));
+    EXPECT_EQ(DecodeApiComponent(signature.data() + 32, 32), Decode(expected_s));
+
+    DL_GroupParameters_EC<ECP> params;
+    params.Initialize(secp256r1());
+    const Integer d = Decode(private_key_canonical);
+    const Integer e = Decode(digest.data(), digest.size());
+    const ECP::Point public_point = params.ExponentiateBase(d);
+    const ReferenceSignature reference{Decode(expected_r), Decode(expected_s)};
+    ASSERT_TRUE(CryptoPPVerify(params, public_point, e, reference));
+    const std::vector<uint8_t> public_key = ApiPublicKeyBytes(public_point, 32);
+    EXPECT_EQ(uECC_verify(public_key.data(), api_digest.data(), api_digest.size(),
+                          signature.data(), uECC_secp256r1()),
+              1);
+#else
+    GTEST_SKIP() << "secp256r1 is disabled";
+#endif
+}
+
+TEST(EdgeCases, Rfc6979Sha256HandlesHashAtLeastNAndHashLongerThanCurve) {
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        ScopedRng no_blinding_rng(nullptr);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const Integer d = n - 2;
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        const std::vector<uint8_t> private_key = ApiInteger(d, order_bytes);
+
+        std::vector<uint8_t> long_hash(2 * SHA256::DIGESTSIZE);
+        const std::string seed_a = std::string(curve_case.name) + "-long-hash-a";
+        const std::string seed_b = std::string(curve_case.name) + "-long-hash-b";
+        SHA256().CalculateDigest(
+            long_hash.data(), reinterpret_cast<const uint8_t *>(seed_a.data()),
+            seed_a.size());
+        SHA256().CalculateDigest(
+            long_hash.data() + SHA256::DIGESTSIZE,
+            reinterpret_cast<const uint8_t *>(seed_b.data()), seed_b.size());
+        const std::array<std::pair<const char *, std::vector<uint8_t>>, 2> hashes = {{
+            {"bits2int(hash)>=n", Encode((n + 5) << (order_bytes * 8 - order_bits), order_bytes)},
+            {"hash-longer-than-curve", long_hash},
+        }};
+
+        for (const auto &entry : hashes) {
+            SCOPED_TRACE(entry.first);
+            const ReferenceSignature expected = Rfc6979Reference(
+                params, d, entry.second, order_bits, field_bytes);
+            const std::vector<uint8_t> api_hash = ApiComponent(entry.second);
+            CryptoPPSha256Context hash_context;
+            std::vector<uint8_t> signature(2 * field_bytes, 0xA5);
+            ASSERT_EQ(uECC_sign_deterministic(
+                          private_key.data(), api_hash.data(), api_hash.size(),
+                          &hash_context.uecc, signature.data(), curve_case.curve),
+                      1);
+            EXPECT_EQ(DecodeApiComponent(signature.data(), field_bytes), expected.r);
+            EXPECT_EQ(DecodeApiComponent(signature.data() + field_bytes, field_bytes),
+                      expected.s);
+
+            const Integer e = Bits2IntCanonical(entry.second, order_bits) % n;
+            const ECP::Point public_point = params.ExponentiateBase(d);
+            ASSERT_TRUE(CryptoPPVerify(params, public_point, e, expected));
+            const std::vector<uint8_t> public_key =
+                ApiPublicKeyBytes(public_point, field_bytes);
+            EXPECT_EQ(uECC_verify(public_key.data(), api_hash.data(), api_hash.size(),
+                                  signature.data(), curve_case.curve),
+                      1);
+        }
+    }
+}
+
+TEST(EdgeCases, DeterministicRngFailureIsFatalAndBlindingDoesNotChangeSignature) {
+#if uECC_SUPPORTS_secp256r1
+    const uECC_RNG_Function original = uECC_get_rng();
+    const std::vector<uint8_t> private_key = ApiInteger(Integer(7), 32);
+    std::array<uint8_t, SHA256::DIGESTSIZE> canonical_digest{};
+    SHA256().CalculateDigest(canonical_digest.data(),
+                             reinterpret_cast<const uint8_t *>("fatal-rng"), 9);
+    const std::vector<uint8_t> digest = ApiComponent(
+        std::vector<uint8_t>(canonical_digest.begin(), canonical_digest.end()));
+    std::array<uint8_t, 64> unblinded_signature{};
+    std::array<uint8_t, 64> blinded_signature{};
+    std::array<uint8_t, 64> failed_signature{};
+
+    {
+        CryptoPPSha256Context hash_context;
+        ScopedRng no_blinding_rng(nullptr);
+        ASSERT_EQ(uECC_sign_deterministic(
+                      private_key.data(), digest.data(), digest.size(),
+                      &hash_context.uecc, unblinded_signature.data(), uECC_secp256r1()),
+                  1);
+    }
+    {
+        CryptoPPSha256Context hash_context;
+        ScopedRng successful_blinding_rng(&OneRng);
+        ASSERT_EQ(uECC_sign_deterministic(
+                      private_key.data(), digest.data(), digest.size(),
+                      &hash_context.uecc, blinded_signature.data(), uECC_secp256r1()),
+                  1);
+    }
+    EXPECT_EQ(blinded_signature, unblinded_signature);
+
+    // Check both initial-Z and inverse blinding failures, without publishing
+    // either component of an incomplete signature or advancing the nonce.
+    for (unsigned failure_call : {1u, 2u}) {
+        g_fail_once_rng_calls = 0;
+        g_fail_once_rng_failure_call = failure_call;
+        failed_signature.fill(0xA5);
+        const auto untouched = failed_signature;
+        {
+            CryptoPPSha256Context hash_context;
+            ScopedRng fail_once_rng(&FailOnceThenOneRng);
+            EXPECT_EQ(uECC_sign_deterministic(
+                          private_key.data(), digest.data(), digest.size(),
+                          &hash_context.uecc, failed_signature.data(), uECC_secp256r1()),
+                      0);
+        }
+        EXPECT_EQ(g_fail_once_rng_calls, failure_call)
+            << "a fatal blinding RNG error must not advance the RFC6979 nonce";
+        EXPECT_EQ(failed_signature, untouched);
+    }
+    g_fail_once_rng_failure_call = 1;
+    EXPECT_EQ(uECC_get_rng(), original);
+#else
+    GTEST_SKIP() << "secp256r1 is disabled";
+#endif
+}
+
+TEST(EdgeCases, InvalidPublicPointsAndPrivateKeysAreRejectedBeforeEcdh) {
+    ScopedRng no_rng(nullptr);
+    for (const auto &c : EnabledCurves()) {
+        SCOPED_TRACE(c.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(c.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const Integer prime = params.GetCurve().GetField().GetModulus();
+        const size_t bytes = uECC_curve_num_bytes(c.curve);
+        const size_t private_bytes = uECC_curve_num_n_bytes(c.curve);
+        const auto private_key = ApiInteger(Integer(7), private_bytes);
+        const auto hash = EncodeBits2IntInput(Integer::One(), uECC_curve_num_n_bits(c.curve), private_bytes);
+        auto reference = CryptoPPSignature(params, Integer(7), Integer::One(), Integer(7));
+        if (reference.s > n / 2) {
+            reference.s = n - reference.s;
+        }
+        const auto signature = RawSignature(reference, bytes);
+        const std::vector<std::vector<uint8_t>> invalid_points = {
+            std::vector<uint8_t>(2 * bytes, 0),
+            ApiPublicKeyBytes(ECP::Point(Integer::One(), Integer::One()), bytes),
+            ApiPublicKeyBytes(ECP::Point(prime, Integer::One()), bytes),
+        };
+        std::vector<uint8_t> secret(bytes, 0xA5);
+        const auto untouched = secret;
+        for (const auto &pub : invalid_points) {
+            EXPECT_EQ(uECC_valid_public_key(pub.data(), c.curve), 0);
+            EXPECT_EQ(uECC_verify(pub.data(), hash.data(), hash.size(), signature.data(), c.curve), 0);
+            EXPECT_EQ(uECC_shared_secret(pub.data(), private_key.data(), secret.data(), c.curve), 0);
+            EXPECT_EQ(secret, untouched);
+        }
+        const auto valid_peer = ApiPublicKeyBytes(params.GetSubgroupGenerator(), bytes);
+        for (const Integer &d : {Integer::Zero(), n}) {
+            const auto invalid_private = ApiInteger(d, private_bytes);
+            EXPECT_EQ(uECC_shared_secret(valid_peer.data(), invalid_private.data(), secret.data(), c.curve), 0);
+            EXPECT_EQ(secret, untouched);
+        }
+    }
+}
+
+TEST(EdgeCases, FailingRngPropagatesAndScopedOverrideRestoresPreviousRng) {
+#if uECC_SUPPORTS_secp256r1
+    const uECC_RNG_Function original = uECC_get_rng();
+    const std::vector<uint8_t> private_key = ApiInteger(Integer::One(), 32);
+    std::array<uint8_t, SHA256::DIGESTSIZE> canonical_digest{};
+    SHA256().CalculateDigest(canonical_digest.data(),
+                             reinterpret_cast<const uint8_t *>("rng"), 3);
+    const std::vector<uint8_t> digest = ApiComponent(
+        std::vector<uint8_t>(canonical_digest.begin(), canonical_digest.end()));
+    std::array<uint8_t, 64> signature{};
+    CryptoPPSha256Context hash_context;
+
+    {
+        ScopedRng failing_rng(&FailingRng);
+        EXPECT_EQ(uECC_sign(private_key.data(), digest.data(), digest.size(),
+                            signature.data(), uECC_secp256r1()),
+                  0);
+        EXPECT_EQ(uECC_sign_deterministic(private_key.data(), digest.data(), digest.size(),
+                                          &hash_context.uecc, signature.data(),
+                                          uECC_secp256r1()),
+                  0);
+    }
+    EXPECT_EQ(uECC_get_rng(), original);
+#else
+    GTEST_SKIP() << "secp256r1 is disabled";
+#endif
+}

@@ -162,17 +162,6 @@ struct uECC_Curve_t {
 #endif
 };
 
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-static void bcopy(uint8_t *dst,
-                  const uint8_t *src,
-                  unsigned num_bytes) {
-    while (0 != num_bytes) {
-        num_bytes--;
-        dst[num_bytes] = src[num_bytes];
-    }
-}
-#endif
-
 static cmpresult_t uECC_vli_cmp_unsafe(const uECC_word_t *left,
                                        const uECC_word_t *right,
                                        wordcount_t num_words);
@@ -745,10 +734,6 @@ uECC_VLI_API void uECC_vli_modInv(uECC_word_t *result,
 /* Returns 1 if 'point' is the point at infinity, 0 otherwise. */
 #define EccPoint_isZero(point, curve) uECC_vli_isZero((point), (curve)->num_words * 2)
 
-/* Point multiplication algorithm using Montgomery's ladder with co-Z coordinates.
-From http://eprint.iacr.org/2011/338.pdf
-*/
-
 /* Modify (x1, y1) => (x1 * z^2, y1 * z^3) */
 static void apply_z(uECC_word_t * X1,
                     uECC_word_t * Y1,
@@ -762,162 +747,155 @@ static void apply_z(uECC_word_t * X1,
     uECC_vli_modMult_fast(Y1, Y1, t1, curve); /* y1 * z^3 */
 }
 
-/* P = (x1, y1) => 2P, (x2, y2) => P' */
-static void XYcZ_initial_double(uECC_word_t * X1,
-                                uECC_word_t * Y1,
-                                uECC_word_t * X2,
-                                uECC_word_t * Y2,
-                                const uECC_word_t * const initial_Z,
-                                uECC_Curve curve) {
+/* Jacobian points use Z=0 for infinity. Only the first curve->num_words
+   words of each coordinate are used. */
+typedef struct {
+    uECC_word_t x[uECC_MAX_WORDS];
+    uECC_word_t y[uECC_MAX_WORDS];
     uECC_word_t z[uECC_MAX_WORDS];
-    wordcount_t num_words = curve->num_words;
-    if (initial_Z) {
-        uECC_vli_set(z, initial_Z, num_words);
-    } else {
-        uECC_vli_clear(z, num_words);
-        z[0] = 1;
+} JacobianPoint;
+
+/* Select b when use_b is 1, otherwise a. No scalar-indexed memory access. */
+static void vli_select(uECC_word_t *out, const uECC_word_t *a,
+                       const uECC_word_t *b, uECC_word_t use_b, wordcount_t nw) {
+    uECC_word_t mask = (uECC_word_t)0 - use_b;
+    wordcount_t i;
+    for (i = 0; i < nw; ++i) {
+        out[i] = (a[i] & ~mask) | (b[i] & mask);
     }
-
-    uECC_vli_set(X2, X1, num_words);
-    uECC_vli_set(Y2, Y1, num_words);
-
-    apply_z(X1, Y1, z, curve);
-    curve->double_jacobian(X1, Y1, z, curve);
-    apply_z(X2, Y2, z, curve);
 }
 
-/* Input P = (x1, y1, Z), Q = (x2, y2, Z)
-   Output P' = (x1', y1', Z3), P + Q = (x3, y3, Z3)
-   or P => P', Q => P + Q
-   sub = x1' - x3 (used for subsequent call to XYcZ_addC()).
-*/
-static void XYcZ_add(uECC_word_t * X1,
-                     uECC_word_t * Y1,
-                     uECC_word_t * X2,
-                     uECC_word_t * Y2,
-                     uECC_word_t * sub,
-                     uECC_Curve curve) {
-    /* t1 = X1, t2 = Y1, t3 = X2, t4 = Y2 */
-    uECC_word_t t5[uECC_MAX_WORDS];
-    wordcount_t num_words = curve->num_words;
-
-    uECC_vli_modSub(t5, X2, X1, curve->p, num_words);  /* t5 = x2 - x1 */
-    uECC_vli_modSquare_fast(t5, t5, curve);            /* t5 = (x2 - x1)^2 = A */
-    uECC_vli_modMult_fast(X1, X1, t5, curve);          /* x1' = x1*A = B */
-    uECC_vli_modMult_fast(X2, X2, t5, curve);          /* t3 = x2*A = C */
-    uECC_vli_modSub(Y2, Y2, Y1, curve->p, num_words);  /* t4 = y2 - y1 */
-    uECC_vli_modSquare_fast(t5, Y2, curve);            /* t5 = (y2 - y1)^2 = D */
-
-    uECC_vli_modSub(t5, t5, X1, curve->p, num_words);  /* t5 = D - B */
-    uECC_vli_modSub(t5, t5, X2, curve->p, num_words);  /* t5 = D - B - C = x3 */
-    uECC_vli_modSub(X2, X2, X1, curve->p, num_words);  /* t3 = C - B */
-    uECC_vli_modMult_fast(Y1, Y1, X2, curve);          /* y1' = y1*(C - B) */
-    uECC_vli_modSub(sub, X1, t5, curve->p, num_words); /* s = B - x3 */
-    uECC_vli_modMult_fast(Y2, Y2, sub, curve);         /* t4 = (y2 - y1)*(B - x3) */
-    uECC_vli_modSub(Y2, Y2, Y1, curve->p, num_words);  /* t4 = y3 */
-
-    uECC_vli_set(X2, t5, num_words);                   /* move x3 to output */
+static void jacobian_select(JacobianPoint *out, const JacobianPoint *a,
+                            const JacobianPoint *b, uECC_word_t use_b, uECC_Curve curve) {
+    vli_select(out->x, a->x, b->x, use_b, curve->num_words);
+    vli_select(out->y, a->y, b->y, use_b, curve->num_words);
+    vli_select(out->z, a->z, b->z, use_b, curve->num_words);
 }
 
-/* Input P = (x1, y1, Z), Q = (x2, y2, Z), sub = x1 - x2
-   Output P - Q = (x3', y3', Z3), P + Q = (x3, y3, Z3)
-   or P => P - Q, Q => P + Q
-*/
-static void XYcZ_addC(uECC_word_t * X1,
-                      uECC_word_t * Y1,
-                      uECC_word_t * X2,
-                      uECC_word_t * Y2,
-                      uECC_word_t * sub,
-                      uECC_Curve curve) {
-    /* t1 = X1, t2 = Y1, t3 = X2, t4 = Y2 */
-    uECC_word_t t5[uECC_MAX_WORDS];
-    uECC_word_t t6[uECC_MAX_WORDS];
-    uECC_word_t t7[uECC_MAX_WORDS];
-    wordcount_t num_words = curve->num_words;
-
-    uECC_vli_modSquare_fast(t5, sub, curve);          /* t5 = (x2 - x1)^2 = A */
-    uECC_vli_modMult_fast(X1, X1, t5, curve);         /* t1 = x1*A = B */
-    uECC_vli_modMult_fast(X2, X2, t5, curve);         /* t3 = x2*A = C */
-    uECC_vli_modAdd(t5, Y2, Y1, curve->p, num_words); /* t5 = y2 + y1 */
-    uECC_vli_modSub(Y2, Y2, Y1, curve->p, num_words); /* t4 = y2 - y1 */
-
-    uECC_vli_modSub(t6, X2, X1, curve->p, num_words); /* t6 = C - B */
-    uECC_vli_modMult_fast(Y1, Y1, t6, curve);         /* t2 = y1 * (C - B) = E */
-    uECC_vli_modAdd(t6, X1, X2, curve->p, num_words); /* t6 = B + C */
-    uECC_vli_modSquare_fast(X2, Y2, curve);           /* t3 = (y2 - y1)^2 = D */
-    uECC_vli_modSub(X2, X2, t6, curve->p, num_words); /* t3 = D - (B + C) = x3 */
-
-    uECC_vli_modSub(t7, X1, X2, curve->p, num_words); /* t7 = B - x3 */
-    uECC_vli_modMult_fast(Y2, Y2, t7, curve);         /* t4 = (y2 - y1)*(B - x3) */
-    uECC_vli_modSub(Y2, Y2, Y1, curve->p, num_words); /* t4 = (y2 - y1)*(B - x3) - E = y3 */
-
-    uECC_vli_modSquare_fast(t7, t5, curve);           /* t7 = (y2 + y1)^2 = F */
-    uECC_vli_modSub(t7, t7, t6, curve->p, num_words); /* t7 = F - (B + C) = x3' */
-    uECC_vli_modSub(t6, t7, X1, curve->p, num_words); /* t6 = x3' - B */
-    uECC_vli_modMult_fast(t6, t6, t5, curve);         /* t6 = (y2+y1)*(x3' - B) */
-    uECC_vli_modSub(Y1, t6, Y1, curve->p, num_words); /* t2 = (y2+y1)*(x3' - B) - E = y3' */
-
-    uECC_vli_set(X1, t7, num_words);                  /* move x3' to output */
+static void jacobian_copy(JacobianPoint *out, const JacobianPoint *p, uECC_Curve curve) {
+    uECC_vli_set(out->x, p->x, curve->num_words);
+    uECC_vli_set(out->y, p->y, curve->num_words);
+    uECC_vli_set(out->z, p->z, curve->num_words);
 }
 
-/* result may overlap point. */
-static void EccPoint_mult(uECC_word_t * result,
-                          const uECC_word_t * point,
-                          const uECC_word_t * scalar,
-                          const uECC_word_t * initial_Z,
-                          bitcount_t num_bits,
-                          uECC_Curve curve) {
-    /* R0 and R1 */
-    uECC_word_t Rx[2][uECC_MAX_WORDS];
-    uECC_word_t Ry[2][uECC_MAX_WORDS];
-    uECC_word_t z[uECC_MAX_WORDS];
-    uECC_word_t sub[uECC_MAX_WORDS];
+static void jacobian_clear(JacobianPoint *p, uECC_Curve curve) {
+    uECC_vli_clear(p->x, curve->num_words);
+    uECC_vli_clear(p->y, curve->num_words);
+    uECC_vli_clear(p->z, curve->num_words);
+}
+
+static void jacobian_from_affine(JacobianPoint *out, const uECC_word_t *point,
+                                 const uECC_word_t *initial_Z, uECC_Curve curve) {
+    wordcount_t i, nw = curve->num_words;
+    uECC_word_t mask = (uECC_word_t)0 - !EccPoint_isZero(point, curve);
+    uECC_vli_set(out->x, point, nw);
+    uECC_vli_set(out->y, point + nw, nw);
+    uECC_vli_clear(out->z, nw);
+    out->z[0] = 1;
+    if (initial_Z) { /* Configuration, not a scalar-dependent choice. */
+        uECC_vli_set(out->z, initial_Z, nw);
+    }
+    apply_z(out->x, out->y, out->z, curve);
+    for (i = 0; i < nw; ++i) {
+        out->z[i] &= mask;
+    }
+}
+
+/* Always execute the curve doubling, including when p is infinity. Substitute
+   the valid generator for infinity, then mask the dummy result away. */
+static void jacobian_double(JacobianPoint *out, const JacobianPoint *p, uECC_Curve curve) {
+    uECC_word_t one[uECC_MAX_WORDS] = {1};
+    uECC_word_t infinity = uECC_vli_isZero(p->z, curve->num_words);
+    uECC_word_t mask;
+    wordcount_t i, nw = curve->num_words;
+    vli_select(out->x, p->x, curve->G, infinity, nw);
+    vli_select(out->y, p->y, curve->G + nw, infinity, nw);
+    vli_select(out->z, p->z, one, infinity, nw);
+    curve->double_jacobian(out->x, out->y, out->z, curve);
+    mask = (uECC_word_t)0 - !(infinity | uECC_vli_isZero(out->z, nw));
+    for (i = 0; i < nw; ++i) {
+        out->x[i] &= mask;
+        out->y[i] &= mask;
+        out->z[i] &= mask;
+    }
+}
+
+/* Complete handling around the standard mixed Jacobian addition formula.
+   Compute generic addition AND doubling every time, then select P+P, P+(-P),
+   O+Q and P+O with masks. out must not alias p; qj represents affine q (possibly
+   randomized with an initial Z) and is selected when p is infinity. */
+static void jacobian_add_mixed(JacobianPoint *out, const JacobianPoint *p,
+                               const uECC_word_t *q, const JacobianPoint *qj,
+                               uECC_Curve curve) {
+    JacobianPoint doubled, zero;
+    uECC_word_t h[uECC_MAX_WORDS], r[uECC_MAX_WORDS];
+    uECC_word_t t3[uECC_MAX_WORDS], t4[uECC_MAX_WORDS], t5[uECC_MAX_WORDS];
+    uECC_word_t same_x, same_y;
+    wordcount_t nw = curve->num_words;
+
+    jacobian_double(&doubled, p, curve);
+    jacobian_clear(&zero, curve);
+    uECC_vli_modSquare_fast(h, p->z, curve);
+    uECC_vli_modMult_fast(r, q, h, curve);             /* U2 */
+    uECC_vli_modMult_fast(t3, h, p->z, curve);
+    uECC_vli_modMult_fast(t4, q + nw, t3, curve);      /* S2 */
+    uECC_vli_modSub(h, r, p->x, curve->p, nw);         /* H */
+    uECC_vli_modSub(r, t4, p->y, curve->p, nw);        /* R */
+    same_x = uECC_vli_isZero(h, nw);
+    same_y = uECC_vli_isZero(r, nw);
+
+    uECC_vli_modSquare_fast(t3, r, curve);
+    uECC_vli_modSquare_fast(t4, h, curve);
+    uECC_vli_modMult_fast(t5, p->x, t4, curve);        /* X1*H^2 */
+    uECC_vli_modMult_fast(t4, t4, h, curve);           /* H^3 */
+    uECC_vli_modSub(t3, t3, t4, curve->p, nw);
+    uECC_vli_modSub(out->x, t3, t5, curve->p, nw);
+    uECC_vli_modSub(out->x, out->x, t5, curve->p, nw);
+    uECC_vli_modSub(t3, t5, out->x, curve->p, nw);
+    uECC_vli_modMult_fast(t3, r, t3, curve);
+    uECC_vli_modMult_fast(t4, p->y, t4, curve);
+    uECC_vli_modSub(out->y, t3, t4, curve->p, nw);
+    uECC_vli_modMult_fast(out->z, h, p->z, curve);
+
+    jacobian_select(out, out, &zero, same_x, curve);
+    jacobian_select(out, out, &doubled, same_x & same_y, curve);
+    jacobian_select(out, out, qj, uECC_vli_isZero(p->z, nw), curve);
+    jacobian_select(out, out, p, EccPoint_isZero(q, curve), curve);
+}
+
+static void jacobian_to_affine(uECC_word_t *out, const JacobianPoint *p, uECC_Curve curve) {
+    uECC_word_t inverse[uECC_MAX_WORDS], one[uECC_MAX_WORDS] = {1};
+    uECC_word_t infinity = uECC_vli_isZero(p->z, curve->num_words);
+    uECC_word_t mask = (uECC_word_t)0 - !infinity;
+    wordcount_t i, nw = curve->num_words;
+    /* Do not take modInv's zero-input shortcut when the result is infinity. */
+    vli_select(inverse, p->z, one, infinity, nw);
+    uECC_vli_modInv(inverse, inverse, curve->p, nw);
+    uECC_vli_set(out, p->x, nw);
+    uECC_vli_set(out + nw, p->y, nw);
+    apply_z(out, out + nw, inverse, curve);
+    for (i = 0; i < 2 * nw; ++i) {
+        out[i] &= mask;
+    }
+}
+
+/* Fixed point-operation schedule for ALL scalars, with no exceptional-scalar
+   fallback and no scalar-indexed point table. This is NOT an overall constant-
+   time guarantee: field arithmetic, inversion and generated machine code still
+   require a separate side-channel audit. result may overlap point or scalar. */
+static void EccPoint_mult(uECC_word_t *result, const uECC_word_t *point,
+                          const uECC_word_t *scalar, const uECC_word_t *initial_Z,
+                          bitcount_t num_bits, uECC_Curve curve) {
+    JacobianPoint r, doubled, added, base;
     bitcount_t i;
-    uECC_word_t nb;
-    wordcount_t num_words = curve->num_words;
-
-    uECC_vli_set(Rx[1], point, num_words);
-    uECC_vli_set(Ry[1], point + num_words, num_words);
-
-    XYcZ_initial_double(Rx[1], Ry[1], Rx[0], Ry[0], initial_Z, curve);
-    uECC_vli_modSub(sub, Rx[0], Rx[1], curve->p, num_words);
-
-    for (i = num_bits - 2; i > 0; --i) {
-        nb = !uECC_vli_testBit(scalar, i);
-        XYcZ_addC(Rx[1 - nb], Ry[1 - nb], Rx[nb], Ry[nb], sub, curve);
-        XYcZ_add(Rx[nb], Ry[nb], Rx[1 - nb], Ry[1 - nb], sub, curve);
+    jacobian_clear(&r, curve);
+    jacobian_from_affine(&base, point, initial_Z, curve);
+    for (i = num_bits - 1; i >= 0; --i) {
+        jacobian_double(&doubled, &r, curve);
+        jacobian_add_mixed(&added, &doubled, point, &base, curve);
+        jacobian_select(&r, &doubled, &added, !!uECC_vli_testBit(scalar, i), curve);
     }
-
-    nb = !uECC_vli_testBit(scalar, 0);
-    XYcZ_addC(Rx[1 - nb], Ry[1 - nb], Rx[nb], Ry[nb], sub, curve);
-
-    /* Find final 1/Z value. */
-    uECC_vli_modSub(z, Rx[1], Rx[0], curve->p, num_words); /* X1 - X0 */
-    uECC_vli_modMult_fast(z, z, Ry[1 - nb], curve);        /* Yb * (X1 - X0) */
-    uECC_vli_modMult_fast(z, z, point, curve);             /* xP * Yb * (X1 - X0) */
-    uECC_vli_modInv(z, z, curve->p, num_words);            /* 1 / (xP * Yb * (X1 - X0)) */
-    uECC_vli_modMult_fast(z, z, point + num_words, curve); /* yP / (xP * Yb * (X1 - X0)) */
-    uECC_vli_modMult_fast(z, z, Rx[1 - nb], curve);        /* Xb * yP / (xP * Yb * (X1 - X0)) */
-    /* End 1/Z calculation */
-
-    XYcZ_add(Rx[nb], Ry[nb], Rx[1 - nb], Ry[1 - nb], sub, curve);
-    apply_z(Rx[0], Ry[0], z, curve);
-
-    uECC_vli_set(result, Rx[0], num_words);
-    uECC_vli_set(result + num_words, Ry[0], num_words);
-}
-
-static uECC_word_t regularize_k(const uECC_word_t * const k,
-                                uECC_word_t *k0,
-                                uECC_word_t *k1,
-                                uECC_Curve curve) {
-    wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
-    bitcount_t num_n_bits = curve->num_n_bits;
-    uECC_word_t carry = uECC_vli_add(k0, k, curve->n, num_n_words) ||
-        (num_n_bits < ((bitcount_t)num_n_words * uECC_WORD_SIZE * 8) &&
-         uECC_vli_testBit(k0, num_n_bits));
-    uECC_vli_add(k1, k0, curve->n, num_n_words);
-    return carry;
+    jacobian_to_affine(result, &r, curve);
 }
 
 /* Generates a random integer in the range 0 < random < top.
@@ -946,188 +924,17 @@ uECC_VLI_API int uECC_generate_random_int(uECC_word_t *random,
     return 0;
 }
 
-static void binary_double_and_add(uECC_word_t *result,
-                                  const uECC_word_t *point,
-                                  const uECC_word_t *scalar,
-                                  bitcount_t num_bits,
-                                  uECC_Curve curve);
-
 static uECC_word_t EccPoint_compute_public_key(uECC_word_t *result,
                                                uECC_word_t *private_key,
                                                uECC_Curve curve) {
-    /* +1 word for the explicit high bit read by the binary fallback. */
-    uECC_word_t tmp1[uECC_MAX_WORDS + 1];
-    uECC_word_t tmp2[uECC_MAX_WORDS + 1];
-    uECC_word_t *p2[2] = {tmp1, tmp2};
-    uECC_word_t *initial_Z = 0;
-    uECC_word_t carry;
-    wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
-    bitcount_t num_bits = curve->num_n_bits + 1;
-
-    /* The co-Z Montgomery ladder can fail for k=1, n-1, n-2 (issue #167).
-       For these values, use the safe binary double-and-add directly. */
-    {
-        uECC_word_t tmp_check[uECC_MAX_WORDS];
-        uECC_word_t is_problematic = 0;
-
-        /* Check if private_key == 1 */
-        {
-            wordcount_t i;
-            is_problematic = (private_key[0] == 1);
-            for (i = 1; i < num_n_words; ++i) {
-                is_problematic &= (private_key[i] == 0);
-            }
-        }
-
-        /* Check if private_key == n-1 */
-        if (!is_problematic) {
-            /* tmp_check = n - 1 */
-            uECC_vli_set(tmp_check, curve->n, num_n_words);
-            {
-                uECC_word_t one[uECC_MAX_WORDS];
-                uECC_vli_clear(one, num_n_words);
-                one[0] = 1;
-                uECC_vli_sub(tmp_check, tmp_check, one, num_n_words);
-            }
-            is_problematic = uECC_vli_cmp(private_key, tmp_check, num_n_words) == 0;
-        }
-
-        /* Check if private_key == n-2 */
-        if (!is_problematic) {
-            uECC_vli_set(tmp_check, curve->n, num_n_words);
-            {
-                uECC_word_t two[uECC_MAX_WORDS];
-                uECC_vli_clear(two, num_n_words);
-                two[0] = 2;
-                uECC_vli_sub(tmp_check, tmp_check, two, num_n_words);
-            }
-            is_problematic = uECC_vli_cmp(private_key, tmp_check, num_n_words) == 0;
-        }
-
-        if (is_problematic) {
-            uECC_word_t raw_k[uECC_MAX_WORDS + 1];
-            uECC_vli_set(raw_k, private_key, num_n_words);
-            raw_k[num_n_words] = 0;
-            binary_double_and_add(result, curve->G, raw_k, curve->num_n_bits, curve);
-            return 1;
-        }
+    uECC_word_t initial_Z[uECC_MAX_WORDS];
+    if (g_rng_function &&
+            !uECC_generate_random_int(initial_Z, curve->p, curve->num_words)) {
+        return 0;
     }
-
-    /* Clear extra word - regularize_k only writes num_n_words words */
-    tmp1[num_n_words] = 0;
-    tmp2[num_n_words] = 0;
-
-    /* Regularize the bitcount for the private key so that attackers cannot use a side channel
-       attack to learn the number of leading zeros. */
-    carry = regularize_k(private_key, tmp1, tmp2, curve);
-
-    /* Materialize the MSB for the binary fallback; the co-Z ladder assumes it is 1.
-       carry from regularize_k tells whether k+n overflowed.
-       If carry=1: k0 (=k+n) overflowed, its MSB = 1; primary scalar is k0.
-       If carry=0: k0 fits, primary scalar is k1 (=k+n+n). Check second carry. */
-    if (carry) {
-        tmp1[num_n_words] = 1;
-    } else {
-        uECC_word_t _tmp[uECC_MAX_WORDS];
-        uECC_vli_set(_tmp, tmp1, num_n_words);
-        tmp2[num_n_words] = uECC_vli_add(_tmp, _tmp, curve->n, num_n_words);
-    }
-
-    /* If an RNG function was specified, try to get a random initial Z value to improve
-       protection against side-channel attacks. */
-    if (g_rng_function) {
-        if (!uECC_generate_random_int(p2[carry], curve->p, curve->num_words)) {
-            return 0;
-        }
-        initial_Z = p2[carry];
-    }
-    EccPoint_mult(result, curve->G, p2[!carry], initial_Z, num_bits, curve);
-
-    if (EccPoint_isZero(result, curve)) {
-        /* The co-Z Montgomery ladder can produce zero results for certain scalars
-           (k=1,n-1,n-2 regularized to k+αn). Use a correct binary double-and-add
-           fallback based on the same scalar. */
-        binary_double_and_add(result, curve->G, p2[!carry], num_bits, curve);
-    }
-    return 1;
-}
-
-/* Binary double-and-add in Jacobian coordinates with proper infinity handling.
-   Used as a fallback when the co-Z Montgomery ladder fails.
-   WARNING: variable-time; this does not preserve the ladder's side-channel protection. */
-static void binary_double_and_add(uECC_word_t *result,
-                                  const uECC_word_t *point,
-                                  const uECC_word_t *scalar,
-                                  bitcount_t num_bits,
-                                  uECC_Curve curve) {
-    uECC_word_t rx[uECC_MAX_WORDS], ry[uECC_MAX_WORDS], rz[uECC_MAX_WORDS];
-    uECC_word_t t1[uECC_MAX_WORDS], t2[uECC_MAX_WORDS];
-    uECC_word_t t3[uECC_MAX_WORDS], t4[uECC_MAX_WORDS];
-    uECC_word_t t5[uECC_MAX_WORDS], z_inv[uECC_MAX_WORDS];
-    wordcount_t nw = curve->num_words;
-
-    uECC_vli_clear(rx, nw);
-    uECC_vli_clear(ry, nw);
-    uECC_vli_clear(rz, nw);  /* start at infinity */
-
-    for (bitcount_t i = num_bits; i-- > 0; ) {
-        if (!uECC_vli_isZero(rz, nw)) {
-            curve->double_jacobian(rx, ry, rz, curve);
-        }
-        if (!uECC_vli_testBit(scalar, i)) continue;
-
-        if (uECC_vli_isZero(rz, nw)) {
-            uECC_vli_set(rx, point, nw);
-            uECC_vli_set(ry, point + nw, nw);
-            uECC_vli_clear(rz, nw);
-            rz[0] = 1;
-        } else {
-            /* Jacobian addition: (rx:ry:rz) + point(affine) */
-            uECC_vli_modSquare_fast(t1, rz, curve);        /* rz^2 */
-            uECC_vli_modMult_fast(t2, point, t1, curve);   /* U2 = Gx*rz^2 */
-            uECC_vli_modMult_fast(t3, t1, rz, curve);      /* rz^3 */
-            uECC_vli_modMult_fast(t4, point + nw, t3, curve); /* S2 = Gy*rz^3 */
-
-            uECC_vli_modSub(t1, t2, rx, curve->p, nw);     /* H = U2-U1 */
-            uECC_vli_modSub(t2, t4, ry, curve->p, nw);     /* R = S2-S1 */
-
-            if (uECC_vli_isZero(t1, nw)) {
-                if (uECC_vli_isZero(t2, nw)) {
-                    curve->double_jacobian(rx, ry, rz, curve); /* P+P = 2P */
-                } else {
-                    uECC_vli_clear(rx, nw);
-                    uECC_vli_clear(ry, nw);
-                    uECC_vli_clear(rz, nw); /* P+(-P) = O */
-                }
-            } else {
-                uECC_vli_modSquare_fast(t3, t2, curve);    /* R^2 */
-                uECC_vli_modSquare_fast(t4, t1, curve);    /* H^2 */
-                uECC_vli_modMult_fast(t5, rx, t4, curve);  /* U1*H^2 */
-                uECC_vli_modMult_fast(t4, t4, t1, curve);  /* H^3 */
-                uECC_vli_modSub(t3, t3, t4, curve->p, nw); /* R^2 - H^3 */
-                uECC_vli_modSub(rx, t3, t5, curve->p, nw); /* R^2-H^3-U1*H^2 */
-                uECC_vli_modSub(rx, rx, t5, curve->p, nw); /* R^2-H^3-2U1*H^2 */
-
-                uECC_vli_modSub(t3, t5, rx, curve->p, nw);  /* U1*H^2 - X3 */
-                uECC_vli_modMult_fast(t3, t2, t3, curve);   /* R*(U1*H^2-X3) */
-                uECC_vli_modMult_fast(t4, ry, t4, curve);   /* S1*H^3 */
-                uECC_vli_modSub(ry, t3, t4, curve->p, nw);  /* Y3 */
-
-                uECC_vli_modMult_fast(rz, t1, rz, curve);   /* H * rz */
-            }
-        }
-    }
-
-    if (!uECC_vli_isZero(rz, nw)) {
-        /* Convert from Jacobian to affine: x = X/Z^2, y = Y/Z^3 */
-        uECC_vli_modInv(z_inv, rz, curve->p, nw);     /* z_inv = 1/Z */
-        uECC_vli_modSquare_fast(t1, z_inv, curve);     /* t1 = 1/Z^2 */
-        uECC_vli_modMult_fast(rx, rx, t1, curve);      /* x = X/Z^2 */
-        uECC_vli_modMult_fast(t1, t1, z_inv, curve);   /* t1 = 1/Z^3 */
-        uECC_vli_modMult_fast(ry, ry, t1, curve);      /* y = Y/Z^3 */
-    }
-    uECC_vli_set(result, rx, nw);
-    uECC_vli_set(result + nw, ry, nw);
+    EccPoint_mult(result, curve->G, private_key,
+                  g_rng_function ? initial_Z : 0, curve->num_n_bits, curve);
+    return !EccPoint_isZero(result, curve);
 }
 
 #if uECC_WORD_SIZE == 1
@@ -1173,103 +980,78 @@ uECC_VLI_API void uECC_vli_bytesToNative(uECC_word_t *native,
 
 #endif /* uECC_WORD_SIZE */
 
-int uECC_make_key(uint8_t *public_key,
-                  uint8_t *private_key,
-                  uECC_Curve curve) {
+/* Public byte arrays are tightly packed, even when coordinates or the order
+   do not occupy a whole word. Never cast them to padded/aligned word arrays. */
+static void vli_from_api(uECC_word_t *native, const uint8_t *bytes, unsigned size) {
 #if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    uECC_word_t *_private = (uECC_word_t *)private_key;
-    uECC_word_t *_public = (uECC_word_t *)public_key;
+    unsigned i;
+    uECC_vli_clear(native, BITS_TO_WORDS(size * 8));
+    for (i = 0; i < size; ++i) {
+        native[i / uECC_WORD_SIZE] |=
+            (uECC_word_t)bytes[i] << (8 * (i % uECC_WORD_SIZE));
+    }
 #else
-    uECC_word_t _private[uECC_MAX_WORDS];
-    uECC_word_t _public[uECC_MAX_WORDS * 2];
+    uECC_vli_bytesToNative(native, bytes, size);
 #endif
-    uECC_word_t tries;
+}
 
+static void vli_to_api(uint8_t *bytes, unsigned size, const uECC_word_t *native) {
+#if uECC_VLI_NATIVE_LITTLE_ENDIAN
+    unsigned i;
+    for (i = 0; i < size; ++i) {
+        bytes[i] = native[i / uECC_WORD_SIZE] >> (8 * (i % uECC_WORD_SIZE));
+    }
+#else
+    uECC_vli_nativeToBytes(bytes, size, native);
+#endif
+}
+
+uECC_VLI_API int uECC_valid_point(const uECC_word_t *point, uECC_Curve curve);
+
+static int vli_valid_private(const uECC_word_t *key, uECC_Curve curve) {
+    wordcount_t nw = BITS_TO_WORDS(curve->num_n_bits);
+    return !uECC_vli_isZero(key, nw) && uECC_vli_cmp(curve->n, key, nw) == 1;
+}
+
+int uECC_make_key(uint8_t *public_key, uint8_t *private_key, uECC_Curve curve) {
+    uECC_word_t priv[uECC_MAX_WORDS], pub[uECC_MAX_WORDS * 2];
+    uECC_word_t tries;
     for (tries = 0; tries < uECC_RNG_MAX_TRIES; ++tries) {
-        if (!uECC_generate_random_int(_private, curve->n, BITS_TO_WORDS(curve->num_n_bits))) {
+        if (!uECC_generate_random_int(priv, curve->n, BITS_TO_WORDS(curve->num_n_bits))) {
             return 0;
         }
-
-        if (EccPoint_compute_public_key(_public, _private, curve)) {
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN == 0
-            uECC_vli_nativeToBytes(private_key, BITS_TO_BYTES(curve->num_n_bits), _private);
-            uECC_vli_nativeToBytes(public_key, curve->num_bytes, _public);
-            uECC_vli_nativeToBytes(
-                public_key + curve->num_bytes, curve->num_bytes, _public + curve->num_words);
-#endif
+        if (EccPoint_compute_public_key(pub, priv, curve)) {
+            vli_to_api(private_key, BITS_TO_BYTES(curve->num_n_bits), priv);
+            vli_to_api(public_key, curve->num_bytes, pub);
+            vli_to_api(public_key + curve->num_bytes, curve->num_bytes, pub + curve->num_words);
             return 1;
         }
     }
     return 0;
 }
 
-int uECC_shared_secret(const uint8_t *public_key,
-                       const uint8_t *private_key,
-                       uint8_t *secret,
-                       uECC_Curve curve) {
-    uECC_word_t _public[uECC_MAX_WORDS * 2];
-    uECC_word_t _private[uECC_MAX_WORDS + 1];
-
-    uECC_word_t tmp[uECC_MAX_WORDS + 1];
-    uECC_word_t *p2[2] = {_private, tmp};
-    uECC_word_t *initial_Z = 0;
-    uECC_word_t carry;
-    wordcount_t num_words = curve->num_words;
-    wordcount_t num_bytes = curve->num_bytes;
-    wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
-
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    bcopy((uint8_t *) _private, private_key, num_bytes);
-    bcopy((uint8_t *) _public, public_key, num_bytes*2);
-#else
-    uECC_vli_bytesToNative(_private, private_key, BITS_TO_BYTES(curve->num_n_bits));
-    uECC_vli_bytesToNative(_public, public_key, num_bytes);
-    uECC_vli_bytesToNative(_public + num_words, public_key + num_bytes, num_bytes);
-#endif
-
-    _private[num_n_words] = 0;
-    tmp[num_n_words] = 0;
-
-    /* Regularize the bitcount for the private key so that attackers cannot use a side channel
-       attack to learn the number of leading zeros. */
-    carry = regularize_k(_private, _private, tmp, curve);
-
-    /* Materialize the implicit MSB for the binary fallback. */
-    if (carry) {
-        _private[num_n_words] = 1;
-    } else {
-        uECC_word_t _tmp[uECC_MAX_WORDS];
-        uECC_vli_set(_tmp, _private, num_n_words);
-        tmp[num_n_words] = uECC_vli_add(_tmp, _tmp, curve->n, num_n_words);
+int uECC_shared_secret(const uint8_t *public_key, const uint8_t *private_key,
+                       uint8_t *secret, uECC_Curve curve) {
+    uECC_word_t pub[uECC_MAX_WORDS * 2], priv[uECC_MAX_WORDS];
+    uECC_word_t initial_Z[uECC_MAX_WORDS];
+    wordcount_t nw = curve->num_words, nb = curve->num_bytes;
+    vli_from_api(priv, private_key, BITS_TO_BYTES(curve->num_n_bits));
+    vli_from_api(pub, public_key, nb);
+    vli_from_api(pub + nw, public_key + nb, nb);
+    /* All supported curves have cofactor one. Reject invalid points before
+       multiplying an untrusted peer point by a private scalar. */
+    if (!vli_valid_private(priv, curve) || !uECC_valid_point(pub, curve)) {
+        return 0;
     }
-
-    /* If an RNG function was specified, try to get a random initial Z value to improve
-       protection against side-channel attacks. */
-    if (g_rng_function) {
-        if (!uECC_generate_random_int(p2[carry], curve->p, num_words)) {
-            return 0;
-        }
-        initial_Z = p2[carry];
+    if (g_rng_function && !uECC_generate_random_int(initial_Z, curve->p, nw)) {
+        return 0;
     }
-
-    EccPoint_mult(_public, _public, p2[!carry], initial_Z, curve->num_n_bits + 1, curve);
-
-    if (EccPoint_isZero(_public, curve)) {
-        /* The ladder overwrote _public; restore the peer point for the fallback. */
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-        bcopy((uint8_t *) _public, public_key, num_bytes * 2);
-#else
-        uECC_vli_bytesToNative(_public, public_key, num_bytes);
-        uECC_vli_bytesToNative(_public + num_words, public_key + num_bytes, num_bytes);
-#endif
-        binary_double_and_add(_public, _public, p2[!carry], curve->num_n_bits + 1, curve);
+    EccPoint_mult(pub, pub, priv, g_rng_function ? initial_Z : 0, curve->num_n_bits, curve);
+    if (EccPoint_isZero(pub, curve)) {
+        return 0;
     }
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    bcopy((uint8_t *) secret, (uint8_t *) _public, num_bytes);
-#else
-    uECC_vli_nativeToBytes(secret, num_bytes, _public);
-#endif
-    return !EccPoint_isZero(_public, curve);
+    vli_to_api(secret, nb, pub);
+    return 1;
 }
 
 #if uECC_SUPPORT_COMPRESSED_POINT
@@ -1286,29 +1068,18 @@ void uECC_compress(const uint8_t *public_key, uint8_t *compressed, uECC_Curve cu
 }
 
 void uECC_decompress(const uint8_t *compressed, uint8_t *public_key, uECC_Curve curve) {
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    uECC_word_t *point = (uECC_word_t *)public_key;
-#else
     uECC_word_t point[uECC_MAX_WORDS * 2];
-#endif
     uECC_word_t *y = point + curve->num_words;
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    bcopy(public_key, compressed+1, curve->num_bytes);
-#else
-    uECC_vli_bytesToNative(point, compressed + 1, curve->num_bytes);
-#endif
+    vli_from_api(point, compressed + 1, curve->num_bytes);
     curve->x_side(y, point, curve);
     curve->mod_sqrt(y, curve);
-
     if ((y[0] & 0x01) != (compressed[0] & 0x01)) {
         uECC_vli_sub(y, curve->p, y, curve->num_words);
     }
-
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN == 0
-    uECC_vli_nativeToBytes(public_key, curve->num_bytes, point);
-    uECC_vli_nativeToBytes(public_key + curve->num_bytes, curve->num_bytes, y);
-#endif
+    vli_to_api(public_key, curve->num_bytes, point);
+    vli_to_api(public_key + curve->num_bytes, curve->num_bytes, y);
 }
+
 #endif /* uECC_SUPPORT_COMPRESSED_POINT */
 
 uECC_VLI_API int uECC_valid_point(const uECC_word_t *point, uECC_Curve curve) {
@@ -1335,150 +1106,105 @@ uECC_VLI_API int uECC_valid_point(const uECC_word_t *point, uECC_Curve curve) {
 }
 
 int uECC_valid_public_key(const uint8_t *public_key, uECC_Curve curve) {
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    uECC_word_t *_public = (uECC_word_t *)public_key;
-#else
-    uECC_word_t _public[uECC_MAX_WORDS * 2];
-#endif
-
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN == 0
-    uECC_vli_bytesToNative(_public, public_key, curve->num_bytes);
-    uECC_vli_bytesToNative(
-        _public + curve->num_words, public_key + curve->num_bytes, curve->num_bytes);
-#endif
-    return uECC_valid_point(_public, curve);
+    uECC_word_t pub[uECC_MAX_WORDS * 2];
+    vli_from_api(pub, public_key, curve->num_bytes);
+    vli_from_api(pub + curve->num_words, public_key + curve->num_bytes, curve->num_bytes);
+    return uECC_valid_point(pub, curve);
 }
 
 int uECC_compute_public_key(const uint8_t *private_key, uint8_t *public_key, uECC_Curve curve) {
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    uECC_word_t *_private = (uECC_word_t *)private_key;
-    uECC_word_t *_public = (uECC_word_t *)public_key;
-#else
-    uECC_word_t _private[uECC_MAX_WORDS];
-    uECC_word_t _public[uECC_MAX_WORDS * 2];
-#endif
-
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN == 0
-    uECC_vli_bytesToNative(_private, private_key, BITS_TO_BYTES(curve->num_n_bits));
-#endif
-
-    /* Make sure the private key is in the range [1, n-1]. */
-    if (uECC_vli_isZero(_private, BITS_TO_WORDS(curve->num_n_bits))) {
+    uECC_word_t priv[uECC_MAX_WORDS], pub[uECC_MAX_WORDS * 2];
+    vli_from_api(priv, private_key, BITS_TO_BYTES(curve->num_n_bits));
+    if (!vli_valid_private(priv, curve) || !EccPoint_compute_public_key(pub, priv, curve)) {
         return 0;
     }
-
-    if (uECC_vli_cmp(curve->n, _private, BITS_TO_WORDS(curve->num_n_bits)) != 1) {
-        return 0;
-    }
-
-    /* Compute public key. */
-    if (!EccPoint_compute_public_key(_public, _private, curve)) {
-        return 0;
-    }
-
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN == 0
-    uECC_vli_nativeToBytes(public_key, curve->num_bytes, _public);
-    uECC_vli_nativeToBytes(
-        public_key + curve->num_bytes, curve->num_bytes, _public + curve->num_words);
-#endif
+    vli_to_api(public_key, curve->num_bytes, pub);
+    vli_to_api(public_key + curve->num_bytes, curve->num_bytes, pub + curve->num_words);
     return 1;
 }
 
-
 /* -------- ECDSA code -------- */
 
-static void bits2int(uECC_word_t *native,
-                     const uint8_t *bits,
-                     unsigned bits_size,
-                     uECC_Curve curve) {
+/* RFC 6979 bits2int: take the leftmost qlen bits, without reducing modulo n.
+   Nonces must be rejected, not silently reduced, when they are >= n. */
+static void bits2int_raw(uECC_word_t *native, const uint8_t *bits,
+                         unsigned bits_size, uECC_Curve curve, int little_endian) {
     unsigned num_n_bytes = BITS_TO_BYTES(curve->num_n_bits);
-    unsigned num_n_words = BITS_TO_WORDS(curve->num_n_bits);
+    wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
+    unsigned i;
     int shift;
-    uECC_word_t carry;
-    uECC_word_t *ptr;
-
+    uECC_word_t carry = 0;
+    wordcount_t word;
+    uECC_vli_clear(native, num_n_words);
     if (bits_size > num_n_bytes) {
+        if (little_endian) {
+            bits += bits_size - num_n_bytes;
+        }
         bits_size = num_n_bytes;
     }
-
-    uECC_vli_clear(native, num_n_words);
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    bcopy((uint8_t *) native, bits, bits_size);
-#else
-    uECC_vli_bytesToNative(native, bits, bits_size);
-#endif
-    if (bits_size * 8 <= (unsigned)curve->num_n_bits) {
-        return;
+    if (little_endian) {
+        for (i = 0; i < bits_size; ++i) {
+            native[i / uECC_WORD_SIZE] |=
+                (uECC_word_t)bits[i] << (8 * (i % uECC_WORD_SIZE));
+        }
+    } else {
+        uECC_vli_bytesToNative(native, bits, bits_size);
     }
-    shift = bits_size * 8 - curve->num_n_bits;
-    carry = 0;
-    ptr = native + num_n_words;
-    while (ptr-- > native) {
-        uECC_word_t temp = *ptr;
-        *ptr = (temp >> shift) | carry;
-        carry = temp << (uECC_WORD_BITS - shift);
-    }
-
-    /* Reduce mod curve_n */
-    if (uECC_vli_cmp_unsafe(curve->n, native, num_n_words) != 1) {
-        uECC_vli_sub(native, native, curve->n, num_n_words);
+    shift = (int)(bits_size * 8) - curve->num_n_bits;
+    if (shift > 0) {
+        for (word = num_n_words - 1; word >= 0; --word) {
+            uECC_word_t temp = native[word];
+            native[word] = (temp >> shift) | carry;
+            carry = temp << (uECC_WORD_BITS - shift);
+        }
     }
 }
 
-static int uECC_sign_with_k_internal(const uint8_t *private_key,
-                            const uint8_t *message_hash,
-                            unsigned hash_size,
-                            uECC_word_t *k,
-                            uint8_t *signature,
-                            uECC_Curve curve) {
+/* Reduced message representative for ECDSA and RFC 6979 bits2octets. */
+static void bits2int(uECC_word_t *native, const uint8_t *bits,
+                     unsigned bits_size, uECC_Curve curve) {
+    wordcount_t nw = BITS_TO_WORDS(curve->num_n_bits);
+    bits2int_raw(native, bits, bits_size, curve, uECC_VLI_NATIVE_LITTLE_ENDIAN);
+    if (uECC_vli_cmp(native, curve->n, nw) >= 0) {
+        uECC_vli_sub(native, native, curve->n, nw);
+    }
+}
 
-    uECC_word_t tmp[uECC_MAX_WORDS + 1];
-    uECC_word_t s[uECC_MAX_WORDS + 1];
-    uECC_word_t *k2[2] = {tmp, s};
-    uECC_word_t *initial_Z = 0;
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    uECC_word_t *p = (uECC_word_t *)signature;
-#else
+/* 1 = signature, 0 = invalid key/nonce or retryable r/s, -1 = RNG failure. */
+static int uECC_sign_with_k_internal(const uint8_t *private_key,
+                                     const uint8_t *message_hash, unsigned hash_size,
+                                     uECC_word_t *k, uint8_t *signature, uECC_Curve curve) {
+    uECC_word_t tmp[uECC_MAX_WORDS], s[uECC_MAX_WORDS];
     uECC_word_t p[uECC_MAX_WORDS * 2];
-#endif
-    uECC_word_t carry;
     wordcount_t num_words = curve->num_words;
     wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
-    bitcount_t num_n_bits = curve->num_n_bits;
 
-    /* Make sure 0 < k < curve_n */
-    if (uECC_vli_isZero(k, num_words) || uECC_vli_cmp(curve->n, k, num_n_words) != 1) {
+    if (!vli_valid_private(k, curve)) {
+        return 0;
+    }
+    vli_from_api(tmp, private_key, BITS_TO_BYTES(curve->num_n_bits));
+    if (!vli_valid_private(tmp, curve)) {
+        return 0;
+    }
+    if (g_rng_function && !uECC_generate_random_int(tmp, curve->p, num_words)) {
+        return -1;
+    }
+    EccPoint_mult(p, curve->G, k, g_rng_function ? tmp : 0, curve->num_n_bits, curve);
+    if (EccPoint_isZero(p, curve)) {
         return 0;
     }
 
-    tmp[num_n_words] = 0;
-    s[num_n_words] = 0;
-    carry = regularize_k(k, tmp, s, curve);
-
-    /* Materialize the implicit MSB for the binary fallback. */
-    if (carry) {
-        tmp[num_n_words] = 1;
-    } else {
-        uECC_word_t _tmp[uECC_MAX_WORDS];
-        uECC_vli_set(_tmp, tmp, num_n_words);
-        s[num_n_words] = uECC_vli_add(_tmp, _tmp, curve->n, num_n_words);
+    /* ECDSA uses r = x(kG) mod n, not the unreduced field coordinate.
+       For the supported curves p < 2*n, so at most one subtraction is needed.
+       Pad the order-sized value on secp160r1 before comparing it with n. */
+    if (num_n_words > num_words) {
+        p[num_words] = 0;
     }
-
-    /* If an RNG function was specified, try to get a random initial Z value to improve
-       protection against side-channel attacks. */
-    if (g_rng_function) {
-        if (!uECC_generate_random_int(k2[carry], curve->p, num_words)) {
-            return 0;
-        }
-        initial_Z = k2[carry];
+    if (uECC_vli_cmp(p, curve->n, num_n_words) >= 0) {
+        uECC_vli_sub(p, p, curve->n, num_n_words);
     }
-    EccPoint_mult(p, curve->G, k2[!carry], initial_Z, num_n_bits + 1, curve);
-    if (uECC_vli_isZero(p, num_words)) {
-        /* Co-Z ladder can fail for rare k values; fall back */
-        binary_double_and_add(p, curve->G, k2[!carry], num_n_bits + 1, curve);
-        if (uECC_vli_isZero(p, num_words)) {
-            return 0;
-        }
+    if (uECC_vli_isZero(p, num_n_words)) {
+        return 0;
     }
 
     /* If an RNG function was specified, get a random number
@@ -1487,7 +1213,7 @@ static int uECC_sign_with_k_internal(const uint8_t *private_key,
         uECC_vli_clear(tmp, num_n_words);
         tmp[0] = 1;
     } else if (!uECC_generate_random_int(tmp, curve->n, num_n_words)) {
-        return 0;
+        return -1;
     }
 
     /* Prevent side channel analysis of uECC_vli_modInv() to determine
@@ -1496,15 +1222,7 @@ static int uECC_sign_with_k_internal(const uint8_t *private_key,
     uECC_vli_modInv(k, k, curve->n, num_n_words);       /* k = 1 / k' */
     uECC_vli_modMult(k, k, tmp, curve->n, num_n_words); /* k = 1 / k */
 
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN == 0
-    uECC_vli_nativeToBytes(signature, curve->num_bytes, p); /* store r */
-#endif
-
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    bcopy((uint8_t *) tmp, private_key, BITS_TO_BYTES(curve->num_n_bits));
-#else
-    uECC_vli_bytesToNative(tmp, private_key, BITS_TO_BYTES(curve->num_n_bits)); /* tmp = d */
-#endif
+    vli_from_api(tmp, private_key, BITS_TO_BYTES(curve->num_n_bits)); /* tmp = d */
 
     s[num_n_words - 1] = 0;
     uECC_vli_set(s, p, num_words);
@@ -1513,14 +1231,14 @@ static int uECC_sign_with_k_internal(const uint8_t *private_key,
     bits2int(tmp, message_hash, hash_size, curve);
     uECC_vli_modAdd(s, tmp, s, curve->n, num_n_words); /* s = e + r*d */
     uECC_vli_modMult(s, s, k, curve->n, num_n_words);  /* s = (e + r*d) / k */
-    if (uECC_vli_numBits(s, num_n_words) > (bitcount_t)curve->num_bytes * 8) {
+    /* A zero s is not a signature: let the caller try another nonce. */
+    if (uECC_vli_isZero(s, num_n_words) ||
+            uECC_vli_numBits(s, num_n_words) > (bitcount_t)curve->num_bytes * 8) {
         return 0;
     }
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    bcopy((uint8_t *) signature + curve->num_bytes, (uint8_t *) s, curve->num_bytes);
-#else
-    uECC_vli_nativeToBytes(signature + curve->num_bytes, curve->num_bytes, s);
-#endif
+    /* Publish neither component until both are valid. */
+    vli_to_api(signature, curve->num_bytes, p);
+    vli_to_api(signature + curve->num_bytes, curve->num_bytes, s);
     return 1;
 }
 
@@ -1532,8 +1250,8 @@ int uECC_sign_with_k(const uint8_t *private_key,
                             uint8_t *signature,
                             uECC_Curve curve) {
     uECC_word_t k2[uECC_MAX_WORDS];
-    bits2int(k2, k, BITS_TO_BYTES(curve->num_n_bits), curve);
-    return uECC_sign_with_k_internal(private_key, message_hash, hash_size, k2, signature, curve);
+    bits2int_raw(k2, k, BITS_TO_BYTES(curve->num_n_bits), curve, uECC_VLI_NATIVE_LITTLE_ENDIAN);
+    return uECC_sign_with_k_internal(private_key, message_hash, hash_size, k2, signature, curve) == 1;
 }
 
 int uECC_sign(const uint8_t *private_key,
@@ -1549,8 +1267,11 @@ int uECC_sign(const uint8_t *private_key,
             return 0;
         }
 
-        if (uECC_sign_with_k_internal(private_key, message_hash, hash_size, k, signature, curve)) {
-            return 1;
+        {
+            int result = uECC_sign_with_k_internal(private_key, message_hash, hash_size, k, signature, curve);
+            if (result != 0) {
+                return result == 1;
+            }
         }
     }
     return 0;
@@ -1601,200 +1322,133 @@ static void update_V(const uECC_HashContext *hash_context, uint8_t *K, uint8_t *
     HMAC_finish(hash_context, K, V);
 }
 
-/* Deterministic signing, similar to RFC 6979. Differences are:
-    * We just use H(m) directly rather than bits2octets(H(m))
-      (it is not reduced modulo curve_n).
-    * We generate a value for k (aka T) directly rather than converting endianness.
-
-   Layout of hash_context->tmp: <K> | <V> | (1 byte overlapped 0x00 or 0x01) / <HMAC pad> */
+/* RFC 6979 section 3.2. HMAC input octets and candidate T are always
+   big-endian as specified by the RFC, independent of the public API byte order.
+   This intentionally changes signatures produced by the former "similar to
+   RFC 6979" algorithm (native-word T and unreduced H(m)). */
 int uECC_sign_deterministic(const uint8_t *private_key,
-                            const uint8_t *message_hash,
-                            unsigned hash_size,
+                            const uint8_t *message_hash, unsigned hash_size,
                             const uECC_HashContext *hash_context,
-                            uint8_t *signature,
-                            uECC_Curve curve) {
-    uint8_t *K = hash_context->tmp;
-    uint8_t *V = K + hash_context->result_size;
-    wordcount_t num_bytes = curve->num_bytes;
-    wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
-    bitcount_t num_n_bits = curve->num_n_bits;
+                            uint8_t *signature, uECC_Curve curve) {
+    uint8_t *K, *V;
+    uint8_t x[uECC_MAX_WORDS * uECC_WORD_SIZE];
+    uint8_t h[uECC_MAX_WORDS * uECC_WORD_SIZE];
+    uint8_t T[uECC_MAX_WORDS * uECC_WORD_SIZE];
+    uECC_word_t k[uECC_MAX_WORDS];
+    unsigned rolen = BITS_TO_BYTES(curve->num_n_bits);
     uECC_word_t tries;
-    unsigned i;
+    unsigned i, filled;
+
+    if (!hash_context || !hash_context->tmp || !hash_context->init_hash ||
+            !hash_context->update_hash || !hash_context->finish_hash ||
+            !hash_context->result_size || hash_context->result_size > hash_context->block_size) {
+        return 0;
+    }
+    vli_from_api(k, private_key, rolen);
+    if (!vli_valid_private(k, curve)) {
+        return 0;
+    }
+    uECC_vli_nativeToBytes(x, rolen, k); /* int2octets(x), including p160's 21st byte */
+    bits2int(k, message_hash, hash_size, curve);
+    uECC_vli_nativeToBytes(h, rolen, k); /* bits2octets(H(m)) */
+    K = hash_context->tmp;
+    V = K + hash_context->result_size;
     for (i = 0; i < hash_context->result_size; ++i) {
         V[i] = 0x01;
         K[i] = 0;
     }
 
-    /* K = HMAC_K(V || 0x00 || int2octets(x) || h(m)) */
     HMAC_init(hash_context, K);
     V[hash_context->result_size] = 0x00;
     HMAC_update(hash_context, V, hash_context->result_size + 1);
-    HMAC_update(hash_context, private_key, num_bytes);
-    HMAC_update(hash_context, message_hash, hash_size);
+    HMAC_update(hash_context, x, rolen);
+    HMAC_update(hash_context, h, rolen);
     HMAC_finish(hash_context, K, K);
-
     update_V(hash_context, K, V);
 
-    /* K = HMAC_K(V || 0x01 || int2octets(x) || h(m)) */
     HMAC_init(hash_context, K);
     V[hash_context->result_size] = 0x01;
     HMAC_update(hash_context, V, hash_context->result_size + 1);
-    HMAC_update(hash_context, private_key, num_bytes);
-    HMAC_update(hash_context, message_hash, hash_size);
+    HMAC_update(hash_context, x, rolen);
+    HMAC_update(hash_context, h, rolen);
     HMAC_finish(hash_context, K, K);
-
     update_V(hash_context, K, V);
 
     for (tries = 0; tries < uECC_RNG_MAX_TRIES; ++tries) {
-        uECC_word_t T[uECC_MAX_WORDS];
-        uint8_t *T_ptr = (uint8_t *)T;
-        wordcount_t T_bytes = 0;
-        for (;;) {
+        filled = 0;
+        while (filled < rolen) {
             update_V(hash_context, K, V);
-            for (i = 0; i < hash_context->result_size; ++i) {
-                T_ptr[T_bytes++] = V[i];
-                if (T_bytes >= num_n_words * uECC_WORD_SIZE) {
-                    goto filled;
-                }
+            for (i = 0; i < hash_context->result_size && filled < rolen; ++i) {
+                T[filled++] = V[i];
             }
         }
-    filled:
-        if ((bitcount_t)num_n_words * uECC_WORD_SIZE * 8 > num_n_bits) {
-            uECC_word_t mask = (uECC_word_t)-1;
-            T[num_n_words - 1] &=
-                mask >> ((bitcount_t)(num_n_words * uECC_WORD_SIZE * 8 - num_n_bits));
+        bits2int_raw(k, T, rolen, curve, 0);
+        {
+            int result = uECC_sign_with_k_internal(private_key, message_hash, hash_size, k, signature, curve);
+            if (result != 0) {
+                return result == 1;
+            }
         }
-
-        if (uECC_sign_with_k_internal(private_key, message_hash, hash_size, T, signature, curve)) {
-            return 1;
-        }
-
-        /* K = HMAC_K(V || 0x00) */
+        /* Invalid nonce, zero r/s, or unrepresentable p160 s: RFC retry step. */
         HMAC_init(hash_context, K);
         V[hash_context->result_size] = 0x00;
         HMAC_update(hash_context, V, hash_context->result_size + 1);
         HMAC_finish(hash_context, K, K);
-
         update_V(hash_context, K, V);
     }
     return 0;
 }
 
-static bitcount_t smax(bitcount_t a, bitcount_t b) {
-    return (a > b ? a : b);
-}
-
-int uECC_verify(const uint8_t *public_key,
-                const uint8_t *message_hash,
-                unsigned hash_size,
-                const uint8_t *signature,
-                uECC_Curve curve) {
-    uECC_word_t u1[uECC_MAX_WORDS], u2[uECC_MAX_WORDS];
-    uECC_word_t z[uECC_MAX_WORDS];
-    uECC_word_t sum[uECC_MAX_WORDS * 2];
-    uECC_word_t rx[uECC_MAX_WORDS];
-    uECC_word_t ry[uECC_MAX_WORDS];
-    uECC_word_t tx[uECC_MAX_WORDS];
-    uECC_word_t ty[uECC_MAX_WORDS];
-    uECC_word_t tz[uECC_MAX_WORDS];
-    const uECC_word_t *points[4];
-    const uECC_word_t *point;
-    bitcount_t num_bits;
+int uECC_verify(const uint8_t *public_key, const uint8_t *message_hash,
+                unsigned hash_size, const uint8_t *signature, uECC_Curve curve) {
+    uECC_word_t u1[uECC_MAX_WORDS], u2[uECC_MAX_WORDS], inverse[uECC_MAX_WORDS];
+    uECC_word_t r[uECC_MAX_WORDS] = {0}, s[uECC_MAX_WORDS] = {0};
+    uECC_word_t pub[uECC_MAX_WORDS * 2], result[uECC_MAX_WORDS * 2] = {0};
+    JacobianPoint acc, doubled, added, generator, peer;
+    wordcount_t nw = curve->num_words, nnw = BITS_TO_WORDS(curve->num_n_bits);
     bitcount_t i;
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    uECC_word_t *_public = (uECC_word_t *)public_key;
-#else
-    uECC_word_t _public[uECC_MAX_WORDS * 2];
-#endif
-    uECC_word_t r[uECC_MAX_WORDS], s[uECC_MAX_WORDS];
-    wordcount_t num_words = curve->num_words;
-    wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
 
-    rx[num_n_words - 1] = 0;
-    r[num_n_words - 1] = 0;
-    s[num_n_words - 1] = 0;
-
-#if uECC_VLI_NATIVE_LITTLE_ENDIAN
-    bcopy((uint8_t *) r, signature, curve->num_bytes);
-    bcopy((uint8_t *) s, signature + curve->num_bytes, curve->num_bytes);
-#else
-    uECC_vli_bytesToNative(_public, public_key, curve->num_bytes);
-    uECC_vli_bytesToNative(
-        _public + num_words, public_key + curve->num_bytes, curve->num_bytes);
-    uECC_vli_bytesToNative(r, signature, curve->num_bytes);
-    uECC_vli_bytesToNative(s, signature + curve->num_bytes, curve->num_bytes);
-#endif
-
-    /* r, s must not be 0. */
-    if (uECC_vli_isZero(r, num_words) || uECC_vli_isZero(s, num_words)) {
+    vli_from_api(pub, public_key, curve->num_bytes);
+    vli_from_api(pub + nw, public_key + curve->num_bytes, curve->num_bytes);
+    vli_from_api(r, signature, curve->num_bytes);
+    vli_from_api(s, signature + curve->num_bytes, curve->num_bytes);
+    if (!uECC_valid_point(pub, curve) || !vli_valid_private(r, curve) || !vli_valid_private(s, curve)) {
         return 0;
     }
-
-    /* r, s must be < n. */
-    if (uECC_vli_cmp_unsafe(curve->n, r, num_n_words) != 1 ||
-            uECC_vli_cmp_unsafe(curve->n, s, num_n_words) != 1) {
-        return 0;
-    }
-
-    /* Calculate u1 and u2. */
-    uECC_vli_modInv(z, s, curve->n, num_n_words); /* z = 1/s */
-    u1[num_n_words - 1] = 0;
+    uECC_vli_modInv(inverse, s, curve->n, nnw);
     bits2int(u1, message_hash, hash_size, curve);
-    uECC_vli_modMult(u1, u1, z, curve->n, num_n_words); /* u1 = e/s */
-    uECC_vli_modMult(u2, r, z, curve->n, num_n_words); /* u2 = r/s */
+    uECC_vli_modMult(u1, u1, inverse, curve->n, nnw);
+    uECC_vli_modMult(u2, r, inverse, curve->n, nnw);
 
-    /* Calculate sum = G + Q. */
-    uECC_vli_set(sum, _public, num_words);
-    uECC_vli_set(sum + num_words, _public + num_words, num_words);
-    uECC_vli_set(tx, curve->G, num_words);
-    uECC_vli_set(ty, curve->G + num_words, num_words);
-    uECC_vli_modSub(z, sum, tx, curve->p, num_words); /* z = x2 - x1 */
-    /* Note: safe to use tx for 'sub' param, since tx is not used after XYcZ_add. */
-    XYcZ_add(tx, ty, sum, sum + num_words, tx, curve);
-    uECC_vli_modInv(z, z, curve->p, num_words); /* z = 1/z */
-    apply_z(sum, sum + num_words, z, curve);
-
-    /* Use Shamir's trick to calculate u1*G + u2*Q */
-    points[0] = 0;
-    points[1] = curve->G;
-    points[2] = _public;
-    points[3] = sum;
-    num_bits = smax(uECC_vli_numBits(u1, num_n_words),
-                    uECC_vli_numBits(u2, num_n_words));
-
-    point = points[(!!uECC_vli_testBit(u1, num_bits - 1)) |
-                   ((!!uECC_vli_testBit(u2, num_bits - 1)) << 1)];
-    uECC_vli_set(rx, point, num_words);
-    uECC_vli_set(ry, point + num_words, num_words);
-    uECC_vli_clear(z, num_words);
-    z[0] = 1;
-
-    for (i = num_bits - 2; i >= 0; --i) {
-        uECC_word_t index;
-        curve->double_jacobian(rx, ry, z, curve);
-
-        index = (!!uECC_vli_testBit(u1, i)) | ((!!uECC_vli_testBit(u2, i)) << 1);
-        point = points[index];
-        if (point) {
-            uECC_vli_set(tx, point, num_words);
-            uECC_vli_set(ty, point + num_words, num_words);
-            apply_z(tx, ty, z, curve);
-            uECC_vli_modSub(tz, rx, tx, curve->p, num_words); /* Z = x2 - x1 */
-            XYcZ_add(tx, ty, rx, ry, tx, curve);
-            uECC_vli_modMult_fast(z, z, tz, curve);
+    /* Both scalars and the public key are public during verification. Joint
+       multiplication with complete additions handles Q=G, Q=-G and intermediate
+       infinity without the incomplete G+Q precomputation of Shamir's trick. */
+    jacobian_clear(&acc, curve);
+    jacobian_from_affine(&generator, curve->G, 0, curve);
+    jacobian_from_affine(&peer, pub, 0, curve);
+    for (i = curve->num_n_bits - 1; i >= 0; --i) {
+        jacobian_double(&doubled, &acc, curve);
+        jacobian_copy(&acc, &doubled, curve);
+        if (uECC_vli_testBit(u1, i)) {
+            jacobian_add_mixed(&added, &acc, curve->G, &generator, curve);
+            jacobian_copy(&acc, &added, curve);
+        }
+        if (uECC_vli_testBit(u2, i)) {
+            jacobian_add_mixed(&added, &acc, pub, &peer, curve);
+            jacobian_copy(&acc, &added, curve);
         }
     }
-
-    uECC_vli_modInv(z, z, curve->p, num_words); /* Z = 1/Z */
-    apply_z(rx, ry, z, curve);
-
-    /* v = x1 (mod n) */
-    if (uECC_vli_cmp_unsafe(curve->n, rx, num_n_words) != 1) {
-        uECC_vli_sub(rx, rx, curve->n, num_n_words);
+    if (uECC_vli_isZero(acc.z, nw)) {
+        return 0;
     }
-
-    /* Accept only if v == r. */
-    return (int)(uECC_vli_equal(rx, r, num_words));
+    jacobian_to_affine(result, &acc, curve);
+    if (nnw > nw) {
+        result[nw] = 0;
+    }
+    if (uECC_vli_cmp_unsafe(result, curve->n, nnw) >= 0) {
+        uECC_vli_sub(result, result, curve->n, nnw);
+    }
+    return uECC_vli_equal(result, r, nnw);
 }
 
 #if uECC_ENABLE_VLI_API
@@ -1853,28 +1507,13 @@ void uECC_vli_mmod_fast(uECC_word_t *result, uECC_word_t *product, uECC_Curve cu
 #endif
 }
 
-void uECC_point_mult(uECC_word_t *result,
-                     const uECC_word_t *point,
-                     const uECC_word_t *scalar,
-                     uECC_Curve curve) {
-    uECC_word_t tmp1[uECC_MAX_WORDS + 1];
-    uECC_word_t tmp2[uECC_MAX_WORDS + 1];
-    uECC_word_t *p2[2] = {tmp1, tmp2};
-    wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
-
-    tmp1[num_n_words] = 0;
-    tmp2[num_n_words] = 0;
-    uECC_word_t carry = regularize_k(scalar, tmp1, tmp2, curve);
-
-    if (carry) {
-        tmp1[num_n_words] = 1;
-    } else {
-        uECC_word_t _tmp[uECC_MAX_WORDS];
-        uECC_vli_set(_tmp, tmp1, num_n_words);
-        tmp2[num_n_words] = uECC_vli_add(_tmp, _tmp, curve->n, num_n_words);
-    }
-
-    EccPoint_mult(result, point, p2[!carry], 0, curve->num_n_bits + 1, curve);
+void uECC_point_mult(uECC_word_t *result, const uECC_word_t *point,
+                     const uECC_word_t *scalar, uECC_Curve curve) {
+    /* The VLI API accepts the entire order-sized word array, including 0, n
+       and values above n. Multiplication naturally reduces valid subgroup
+       points modulo their order, without truncating the scalar's high bits. */
+    EccPoint_mult(result, point, scalar, 0,
+                  BITS_TO_WORDS(curve->num_n_bits) * uECC_WORD_BITS, curve);
 }
 
 #endif /* uECC_ENABLE_VLI_API */

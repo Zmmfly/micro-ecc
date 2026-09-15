@@ -14,6 +14,19 @@ target("microecc")
     end
 target_end()
 
+-- Enable the optional VLI API only in the regression-test library.
+target("microecc_vli_tests")
+    set_default(false)
+    set_kind("static")
+    set_languages("c99")
+    add_files("uECC.c")
+    add_includedirs(".", {public = true})
+    add_defines("uECC_ENABLE_VLI_API=1", {public = true})
+    if is_plat("windows", "mingw") then
+        add_syslinks("advapi32", {public = true})
+    end
+target_end()
+
 for _, file in ipairs(table.join(os.files("test/**.c"), os.files("test/**.cc"))) do
     local target_prefix = "uecc_test_"
     local relative_path = path.relative(file, "test")
@@ -25,7 +38,11 @@ for _, file in ipairs(table.join(os.files("test/**.c"), os.files("test/**.cc")))
     target(target_name)
         set_default(false)
         set_kind("binary")
-        add_deps("microecc")
+        if relative_path == "edge_cases.cc" then
+            add_deps("microecc_vli_tests")
+        else
+            add_deps("microecc")
+        end
         add_files(file)
         add_includedirs("test")
 
@@ -34,6 +51,8 @@ for _, file in ipairs(table.join(os.files("test/**.c"), os.files("test/**.cc")))
             add_packages("gtest")
             if relative_path == "interoperability.cc" then
                 add_packages("cryptopp", "fmt")
+            elseif relative_path == "edge_cases.cc" then
+                add_packages("cryptopp")
             elseif relative_path == "openssl_interop.cc" then
                 add_packages("openssl3", "fmt")
             end
