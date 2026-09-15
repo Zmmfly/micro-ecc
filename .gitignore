@@ -9,3 +9,5 @@ __pycache__
 *.o
 *.so
 .DS_Store
+.xmake/
+build/

@@ -946,18 +946,92 @@ uECC_VLI_API int uECC_generate_random_int(uECC_word_t *random,
     return 0;
 }
 
+static void binary_double_and_add(uECC_word_t *result,
+                                  const uECC_word_t *point,
+                                  const uECC_word_t *scalar,
+                                  bitcount_t num_bits,
+                                  uECC_Curve curve);
+
 static uECC_word_t EccPoint_compute_public_key(uECC_word_t *result,
                                                uECC_word_t *private_key,
                                                uECC_Curve curve) {
-    uECC_word_t tmp1[uECC_MAX_WORDS];
-    uECC_word_t tmp2[uECC_MAX_WORDS];
+    /* +1 word for the explicit high bit read by the binary fallback. */
+    uECC_word_t tmp1[uECC_MAX_WORDS + 1];
+    uECC_word_t tmp2[uECC_MAX_WORDS + 1];
     uECC_word_t *p2[2] = {tmp1, tmp2};
     uECC_word_t *initial_Z = 0;
     uECC_word_t carry;
+    wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
+    bitcount_t num_bits = curve->num_n_bits + 1;
+
+    /* The co-Z Montgomery ladder can fail for k=1, n-1, n-2 (issue #167).
+       For these values, use the safe binary double-and-add directly. */
+    {
+        uECC_word_t tmp_check[uECC_MAX_WORDS];
+        uECC_word_t is_problematic = 0;
+
+        /* Check if private_key == 1 */
+        {
+            wordcount_t i;
+            is_problematic = (private_key[0] == 1);
+            for (i = 1; i < num_n_words; ++i) {
+                is_problematic &= (private_key[i] == 0);
+            }
+        }
+
+        /* Check if private_key == n-1 */
+        if (!is_problematic) {
+            /* tmp_check = n - 1 */
+            uECC_vli_set(tmp_check, curve->n, num_n_words);
+            {
+                uECC_word_t one[uECC_MAX_WORDS];
+                uECC_vli_clear(one, num_n_words);
+                one[0] = 1;
+                uECC_vli_sub(tmp_check, tmp_check, one, num_n_words);
+            }
+            is_problematic = uECC_vli_cmp(private_key, tmp_check, num_n_words) == 0;
+        }
+
+        /* Check if private_key == n-2 */
+        if (!is_problematic) {
+            uECC_vli_set(tmp_check, curve->n, num_n_words);
+            {
+                uECC_word_t two[uECC_MAX_WORDS];
+                uECC_vli_clear(two, num_n_words);
+                two[0] = 2;
+                uECC_vli_sub(tmp_check, tmp_check, two, num_n_words);
+            }
+            is_problematic = uECC_vli_cmp(private_key, tmp_check, num_n_words) == 0;
+        }
+
+        if (is_problematic) {
+            uECC_word_t raw_k[uECC_MAX_WORDS + 1];
+            uECC_vli_set(raw_k, private_key, num_n_words);
+            raw_k[num_n_words] = 0;
+            binary_double_and_add(result, curve->G, raw_k, curve->num_n_bits, curve);
+            return 1;
+        }
+    }
+
+    /* Clear extra word - regularize_k only writes num_n_words words */
+    tmp1[num_n_words] = 0;
+    tmp2[num_n_words] = 0;
 
     /* Regularize the bitcount for the private key so that attackers cannot use a side channel
        attack to learn the number of leading zeros. */
     carry = regularize_k(private_key, tmp1, tmp2, curve);
+
+    /* Materialize the MSB for the binary fallback; the co-Z ladder assumes it is 1.
+       carry from regularize_k tells whether k+n overflowed.
+       If carry=1: k0 (=k+n) overflowed, its MSB = 1; primary scalar is k0.
+       If carry=0: k0 fits, primary scalar is k1 (=k+n+n). Check second carry. */
+    if (carry) {
+        tmp1[num_n_words] = 1;
+    } else {
+        uECC_word_t _tmp[uECC_MAX_WORDS];
+        uECC_vli_set(_tmp, tmp1, num_n_words);
+        tmp2[num_n_words] = uECC_vli_add(_tmp, _tmp, curve->n, num_n_words);
+    }
 
     /* If an RNG function was specified, try to get a random initial Z value to improve
        protection against side-channel attacks. */
@@ -967,12 +1041,93 @@ static uECC_word_t EccPoint_compute_public_key(uECC_word_t *result,
         }
         initial_Z = p2[carry];
     }
-    EccPoint_mult(result, curve->G, p2[!carry], initial_Z, curve->num_n_bits + 1, curve);
+    EccPoint_mult(result, curve->G, p2[!carry], initial_Z, num_bits, curve);
 
     if (EccPoint_isZero(result, curve)) {
-        return 0;
+        /* The co-Z Montgomery ladder can produce zero results for certain scalars
+           (k=1,n-1,n-2 regularized to k+αn). Use a correct binary double-and-add
+           fallback based on the same scalar. */
+        binary_double_and_add(result, curve->G, p2[!carry], num_bits, curve);
     }
     return 1;
+}
+
+/* Binary double-and-add in Jacobian coordinates with proper infinity handling.
+   Used as a fallback when the co-Z Montgomery ladder fails.
+   WARNING: variable-time; this does not preserve the ladder's side-channel protection. */
+static void binary_double_and_add(uECC_word_t *result,
+                                  const uECC_word_t *point,
+                                  const uECC_word_t *scalar,
+                                  bitcount_t num_bits,
+                                  uECC_Curve curve) {
+    uECC_word_t rx[uECC_MAX_WORDS], ry[uECC_MAX_WORDS], rz[uECC_MAX_WORDS];
+    uECC_word_t t1[uECC_MAX_WORDS], t2[uECC_MAX_WORDS];
+    uECC_word_t t3[uECC_MAX_WORDS], t4[uECC_MAX_WORDS];
+    uECC_word_t t5[uECC_MAX_WORDS], z_inv[uECC_MAX_WORDS];
+    wordcount_t nw = curve->num_words;
+
+    uECC_vli_clear(rx, nw);
+    uECC_vli_clear(ry, nw);
+    uECC_vli_clear(rz, nw);  /* start at infinity */
+
+    for (bitcount_t i = num_bits; i-- > 0; ) {
+        if (!uECC_vli_isZero(rz, nw)) {
+            curve->double_jacobian(rx, ry, rz, curve);
+        }
+        if (!uECC_vli_testBit(scalar, i)) continue;
+
+        if (uECC_vli_isZero(rz, nw)) {
+            uECC_vli_set(rx, point, nw);
+            uECC_vli_set(ry, point + nw, nw);
+            uECC_vli_clear(rz, nw);
+            rz[0] = 1;
+        } else {
+            /* Jacobian addition: (rx:ry:rz) + point(affine) */
+            uECC_vli_modSquare_fast(t1, rz, curve);        /* rz^2 */
+            uECC_vli_modMult_fast(t2, point, t1, curve);   /* U2 = Gx*rz^2 */
+            uECC_vli_modMult_fast(t3, t1, rz, curve);      /* rz^3 */
+            uECC_vli_modMult_fast(t4, point + nw, t3, curve); /* S2 = Gy*rz^3 */
+
+            uECC_vli_modSub(t1, t2, rx, curve->p, nw);     /* H = U2-U1 */
+            uECC_vli_modSub(t2, t4, ry, curve->p, nw);     /* R = S2-S1 */
+
+            if (uECC_vli_isZero(t1, nw)) {
+                if (uECC_vli_isZero(t2, nw)) {
+                    curve->double_jacobian(rx, ry, rz, curve); /* P+P = 2P */
+                } else {
+                    uECC_vli_clear(rx, nw);
+                    uECC_vli_clear(ry, nw);
+                    uECC_vli_clear(rz, nw); /* P+(-P) = O */
+                }
+            } else {
+                uECC_vli_modSquare_fast(t3, t2, curve);    /* R^2 */
+                uECC_vli_modSquare_fast(t4, t1, curve);    /* H^2 */
+                uECC_vli_modMult_fast(t5, rx, t4, curve);  /* U1*H^2 */
+                uECC_vli_modMult_fast(t4, t4, t1, curve);  /* H^3 */
+                uECC_vli_modSub(t3, t3, t4, curve->p, nw); /* R^2 - H^3 */
+                uECC_vli_modSub(rx, t3, t5, curve->p, nw); /* R^2-H^3-U1*H^2 */
+                uECC_vli_modSub(rx, rx, t5, curve->p, nw); /* R^2-H^3-2U1*H^2 */
+
+                uECC_vli_modSub(t3, t5, rx, curve->p, nw);  /* U1*H^2 - X3 */
+                uECC_vli_modMult_fast(t3, t2, t3, curve);   /* R*(U1*H^2-X3) */
+                uECC_vli_modMult_fast(t4, ry, t4, curve);   /* S1*H^3 */
+                uECC_vli_modSub(ry, t3, t4, curve->p, nw);  /* Y3 */
+
+                uECC_vli_modMult_fast(rz, t1, rz, curve);   /* H * rz */
+            }
+        }
+    }
+
+    if (!uECC_vli_isZero(rz, nw)) {
+        /* Convert from Jacobian to affine: x = X/Z^2, y = Y/Z^3 */
+        uECC_vli_modInv(z_inv, rz, curve->p, nw);     /* z_inv = 1/Z */
+        uECC_vli_modSquare_fast(t1, z_inv, curve);     /* t1 = 1/Z^2 */
+        uECC_vli_modMult_fast(rx, rx, t1, curve);      /* x = X/Z^2 */
+        uECC_vli_modMult_fast(t1, t1, z_inv, curve);   /* t1 = 1/Z^3 */
+        uECC_vli_modMult_fast(ry, ry, t1, curve);      /* y = Y/Z^3 */
+    }
+    uECC_vli_set(result, rx, nw);
+    uECC_vli_set(result + nw, ry, nw);
 }
 
 #if uECC_WORD_SIZE == 1
@@ -1053,14 +1208,15 @@ int uECC_shared_secret(const uint8_t *public_key,
                        uint8_t *secret,
                        uECC_Curve curve) {
     uECC_word_t _public[uECC_MAX_WORDS * 2];
-    uECC_word_t _private[uECC_MAX_WORDS];
+    uECC_word_t _private[uECC_MAX_WORDS + 1];
 
-    uECC_word_t tmp[uECC_MAX_WORDS];
+    uECC_word_t tmp[uECC_MAX_WORDS + 1];
     uECC_word_t *p2[2] = {_private, tmp};
     uECC_word_t *initial_Z = 0;
     uECC_word_t carry;
     wordcount_t num_words = curve->num_words;
     wordcount_t num_bytes = curve->num_bytes;
+    wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
 
 #if uECC_VLI_NATIVE_LITTLE_ENDIAN
     bcopy((uint8_t *) _private, private_key, num_bytes);
@@ -1071,9 +1227,21 @@ int uECC_shared_secret(const uint8_t *public_key,
     uECC_vli_bytesToNative(_public + num_words, public_key + num_bytes, num_bytes);
 #endif
 
+    _private[num_n_words] = 0;
+    tmp[num_n_words] = 0;
+
     /* Regularize the bitcount for the private key so that attackers cannot use a side channel
        attack to learn the number of leading zeros. */
     carry = regularize_k(_private, _private, tmp, curve);
+
+    /* Materialize the implicit MSB for the binary fallback. */
+    if (carry) {
+        _private[num_n_words] = 1;
+    } else {
+        uECC_word_t _tmp[uECC_MAX_WORDS];
+        uECC_vli_set(_tmp, _private, num_n_words);
+        tmp[num_n_words] = uECC_vli_add(_tmp, _tmp, curve->n, num_n_words);
+    }
 
     /* If an RNG function was specified, try to get a random initial Z value to improve
        protection against side-channel attacks. */
@@ -1085,6 +1253,17 @@ int uECC_shared_secret(const uint8_t *public_key,
     }
 
     EccPoint_mult(_public, _public, p2[!carry], initial_Z, curve->num_n_bits + 1, curve);
+
+    if (EccPoint_isZero(_public, curve)) {
+        /* The ladder overwrote _public; restore the peer point for the fallback. */
+#if uECC_VLI_NATIVE_LITTLE_ENDIAN
+        bcopy((uint8_t *) _public, public_key, num_bytes * 2);
+#else
+        uECC_vli_bytesToNative(_public, public_key, num_bytes);
+        uECC_vli_bytesToNative(_public + num_words, public_key + num_bytes, num_bytes);
+#endif
+        binary_double_and_add(_public, _public, p2[!carry], curve->num_n_bits + 1, curve);
+    }
 #if uECC_VLI_NATIVE_LITTLE_ENDIAN
     bcopy((uint8_t *) secret, (uint8_t *) _public, num_bytes);
 #else
@@ -1253,8 +1432,8 @@ static int uECC_sign_with_k_internal(const uint8_t *private_key,
                             uint8_t *signature,
                             uECC_Curve curve) {
 
-    uECC_word_t tmp[uECC_MAX_WORDS];
-    uECC_word_t s[uECC_MAX_WORDS];
+    uECC_word_t tmp[uECC_MAX_WORDS + 1];
+    uECC_word_t s[uECC_MAX_WORDS + 1];
     uECC_word_t *k2[2] = {tmp, s};
     uECC_word_t *initial_Z = 0;
 #if uECC_VLI_NATIVE_LITTLE_ENDIAN
@@ -1272,7 +1451,19 @@ static int uECC_sign_with_k_internal(const uint8_t *private_key,
         return 0;
     }
 
+    tmp[num_n_words] = 0;
+    s[num_n_words] = 0;
     carry = regularize_k(k, tmp, s, curve);
+
+    /* Materialize the implicit MSB for the binary fallback. */
+    if (carry) {
+        tmp[num_n_words] = 1;
+    } else {
+        uECC_word_t _tmp[uECC_MAX_WORDS];
+        uECC_vli_set(_tmp, tmp, num_n_words);
+        s[num_n_words] = uECC_vli_add(_tmp, _tmp, curve->n, num_n_words);
+    }
+
     /* If an RNG function was specified, try to get a random initial Z value to improve
        protection against side-channel attacks. */
     if (g_rng_function) {
@@ -1283,7 +1474,11 @@ static int uECC_sign_with_k_internal(const uint8_t *private_key,
     }
     EccPoint_mult(p, curve->G, k2[!carry], initial_Z, num_n_bits + 1, curve);
     if (uECC_vli_isZero(p, num_words)) {
-        return 0;
+        /* Co-Z ladder can fail for rare k values; fall back */
+        binary_double_and_add(p, curve->G, k2[!carry], num_n_bits + 1, curve);
+        if (uECC_vli_isZero(p, num_words)) {
+            return 0;
+        }
     }
 
     /* If an RNG function was specified, get a random number
@@ -1662,10 +1857,22 @@ void uECC_point_mult(uECC_word_t *result,
                      const uECC_word_t *point,
                      const uECC_word_t *scalar,
                      uECC_Curve curve) {
-    uECC_word_t tmp1[uECC_MAX_WORDS];
-    uECC_word_t tmp2[uECC_MAX_WORDS];
+    uECC_word_t tmp1[uECC_MAX_WORDS + 1];
+    uECC_word_t tmp2[uECC_MAX_WORDS + 1];
     uECC_word_t *p2[2] = {tmp1, tmp2};
+    wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
+
+    tmp1[num_n_words] = 0;
+    tmp2[num_n_words] = 0;
     uECC_word_t carry = regularize_k(scalar, tmp1, tmp2, curve);
+
+    if (carry) {
+        tmp1[num_n_words] = 1;
+    } else {
+        uECC_word_t _tmp[uECC_MAX_WORDS];
+        uECC_vli_set(_tmp, tmp1, num_n_words);
+        tmp2[num_n_words] = uECC_vli_add(_tmp, _tmp, curve->n, num_n_words);
+    }
 
     EccPoint_mult(result, point, p2[!carry], 0, curve->num_n_bits + 1, curve);
 }

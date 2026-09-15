@@ -8,7 +8,7 @@ The static version of micro-ecc (ie, where the curve was selected at compile-tim
 Features
 --------
 
- * Resistant to known side-channel attacks.
+ * Side-channel mitigations in the primary ladder (see compatibility fallback notes below).
  * Written in C, with optional GCC inline assembly for AVR, ARM and Thumb platforms.
  * Supports 8, 32, and 64-bit architectures.
  * Small code size.
@@ -30,6 +30,53 @@ I recommend just copying (or symlink) the uECC files into your project. Then jus
 For use with Arduino, you can use the Library Manager to download micro-ecc (**Sketch**=>**Include Library**=>**Manage Libraries**). You can then use uECC just like any other Arduino library (uECC should show up in the **Sketch**=>**Import Library** submenu).
 
 See uECC.h for documentation for each function.
+
+### Building and Testing with Xmake ###
+
+Build the `microecc` static library:
+
+```sh
+xmake f -m release -y
+xmake
+```
+
+Build and run the C tests and C++ compatibility tests:
+
+```sh
+xmake build -a
+xmake test
+```
+
+Xmake recursively discovers `.c` and `.cc` test files under `test/`, including
+subdirectory names in their target names. Tests are always available but excluded
+from the default build. Their dependencies are declared directly and resolved at
+configuration time; the `microecc` library itself has no third-party dependencies.
+
+C++ tests share the GoogleTest entry point in `test/main.hpp`. Only the Crypto++
+interoperability target links Crypto++ and fmt; only the OpenSSL interoperability
+target links OpenSSL 3 and fmt. The original C tests require none of these packages.
+
+The suites cover key generation, public-key edge cases (`d=1,n-1,n-2`), ECDH,
+bidirectional signature interoperability, an RFC 6979 verification vector and
+5,000 rounds of signing/verification stress tests. The Crypto++ external-signature
+suite skips secp160r1 because of its signature component width; the OpenSSL suite
+covers secp192r1, secp224r1, secp256r1 and secp256k1.
+
+### Compatibility Fallback Notes ###
+
+The compatibility implementation includes scalar storage for the explicit high
+bit used by the fallback, and Jacobian double-and-add for exceptional co-Z ladder
+cases. The ECDH fallback
+also restores the original peer point after the ladder overwrites its output;
+a regression test compares edge-case secrets against Crypto++ on all five curves.
+
+The double-and-add fallback is **not constant-time**: it branches on
+scalar bits and does not preserve the primary ladder's randomized initial-Z
+protection. Passing interoperability tests is not a side-channel security audit.
+This fallback is not suitable for deployments requiring resistance to timing or
+power-analysis side channels. In particular, leaking a signing nonce can compromise
+the long-term private key; use a reviewed constant-time implementation in such
+security-sensitive deployments.
 
 ### Compilation Notes ###
 
