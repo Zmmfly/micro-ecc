@@ -20,12 +20,12 @@ Features
 
 Usage Notes
 -----------
-### Point Representation ###
+### Point Representation
 Compressed points are represented in the standard format as defined in http://www.secg.org/sec1-v2.pdf; uncompressed points are represented in standard format, but without the `0x04` prefix. All functions except `uECC_decompress()` only accept uncompressed points; use `uECC_compress()` and `uECC_decompress()` to convert between compressed and uncompressed point representations.
 
 Private keys are represented in the standard format.
 
-### Using the Code ###
+### Using the Code
 
 I recommend just copying (or symlink) the uECC files into your project. Then just `#include "uECC.h"` to use the micro-ecc functions.
 
@@ -33,7 +33,7 @@ For use with Arduino, you can use the Library Manager to download micro-ecc (**S
 
 See uECC.h for documentation for each function.
 
-### Building and Testing with Xmake ###
+### Building and Testing with Xmake
 
 Build the `microecc` static library:
 
@@ -104,7 +104,7 @@ every build path and report row. The numbers are QEMU-simulated and are not
 silicon measurements; see `docs/qemu-performance.md` for the methodology,
 limitations and results.
 
-### Performance impact ###
+### Performance impact
 
 Two comparisons are reported here, both in QEMU-simulated SysTick ticks under a
 fixed `-icount shift=0,align=off,sleep=off`. Both take the accepted OPT03 library
@@ -122,7 +122,7 @@ setting. A third measurement, in a deliberately different unit (guest instructio
 counts rather than ticks), is reported in *Direct instruction-count verification*
 below.
 
-#### Table 1: OPT03 relative to the pre-optimization baseline ####
+#### Table 1: OPT03 relative to the pre-optimization baseline
 
 `r` is the OPT03 tick count divided by the pre-optimization tick count for the same
 board, curve, compiler optimization, library optimization, curve configuration and
@@ -132,15 +132,15 @@ ticks. The two figures of a cell are each printed in ascending order
 the reduction range runs from the smallest to the largest reduction (the figures in
 a pair therefore belong to opposite ends of the observed range).
 
-| operation | `-O2` / lib2 / all | `-O3` / lib2 / all | `-O3` / lib4 / all |
-| --- | --- | --- | --- |
+| operation        | `-O2` / lib2 / all               | `-O3` / lib2 / all               | `-O3` / lib4 / all               |
+| ---------------- | -------------------------------- | -------------------------------- | -------------------------------- |
 | `compute_public` | 0.691–0.715× (28.5%–30.9% fewer) | 0.690–0.716× (28.4%–31.0% fewer) | 0.677–0.716× (28.4%–32.3% fewer) |
-| `shared_secret` | 0.691–0.715× (28.5%–30.9% fewer) | 0.691–0.716× (28.4%–30.9% fewer) | 0.678–0.716× (28.4%–32.2% fewer) |
-| `sign` | 0.705–0.727× (27.3%–29.5% fewer) | 0.706–0.729× (27.1%–29.4% fewer) | 0.706–0.736× (26.4%–29.4% fewer) |
-| `verify` | 0.699–0.717× (28.3%–30.1% fewer) | 0.699–0.718× (28.2%–30.1% fewer) | 0.694–0.718× (28.2%–30.6% fewer) |
-| `make_key` | 0.691–0.715× (28.5%–30.9% fewer) | 0.690–0.716× (28.4%–31.0% fewer) | 0.677–0.716× (28.4%–32.3% fewer) |
+| `shared_secret`  | 0.691–0.715× (28.5%–30.9% fewer) | 0.691–0.716× (28.4%–30.9% fewer) | 0.678–0.716× (28.4%–32.2% fewer) |
+| `sign`           | 0.705–0.727× (27.3%–29.5% fewer) | 0.706–0.729× (27.1%–29.4% fewer) | 0.706–0.736× (26.4%–29.4% fewer) |
+| `verify`         | 0.699–0.717× (28.3%–30.1% fewer) | 0.699–0.718× (28.2%–30.1% fewer) | 0.694–0.718× (28.2%–30.6% fewer) |
+| `make_key`       | 0.691–0.715× (28.5%–30.9% fewer) | 0.690–0.716× (28.4%–31.0% fewer) | 0.677–0.716× (28.4%–32.3% fewer) |
 
-#### Table 2: OPT03 relative to the historical upstream `541b3a7` ####
+#### Table 2: OPT03 relative to the historical upstream `541b3a7`
 
 `r` is the OPT03 tick count divided by the `541b3a7` tick count for the
 same board, curve, compiler optimization, library optimization, curve
@@ -149,15 +149,15 @@ sign kept**: `+29.4%` means OPT03 needs 29.4% more ticks than the
 historical upstream for that pairing. Nothing in this table is pre-assumed to
 rise or fall.
 
-| operation | `-O2` / lib2 / all | `-O3` / lib2 / all | `-O3` / lib4 / all |
-| --- | --- | --- | --- |
+| operation        | `-O2` / lib2 / all           | `-O3` / lib2 / all           | `-O3` / lib4 / all           |
+| ---------------- | ---------------------------- | ---------------------------- | ---------------------------- |
 | `compute_public` | 1.294–1.386× (+29.4%–+38.6%) | 1.297–1.392× (+29.7%–+39.2%) | 1.297–1.436× (+29.7%–+43.6%) |
-| `shared_secret` | 1.295–1.388× (+29.5%–+38.8%) | 1.298–1.394× (+29.8%–+39.4%) | 1.298–1.434× (+29.8%–+43.4%) |
-| `sign` | 1.273–1.355× (+27.3%–+35.5%) | 1.271–1.359× (+27.1%–+35.9%) | 1.260–1.359× (+26.0%–+35.9%) |
-| `verify` | 1.159–1.202× (+15.9%–+20.2%) | 1.160–1.203× (+16.0%–+20.3%) | 1.164–1.205× (+16.4%–+20.5%) |
-| `make_key` | 1.294–1.386× (+29.4%–+38.6%) | 1.297–1.392× (+29.7%–+39.2%) | 1.297–1.436× (+29.7%–+43.6%) |
+| `shared_secret`  | 1.295–1.388× (+29.5%–+38.8%) | 1.298–1.394× (+29.8%–+39.4%) | 1.298–1.434× (+29.8%–+43.4%) |
+| `sign`           | 1.273–1.355× (+27.3%–+35.5%) | 1.271–1.359× (+27.1%–+35.9%) | 1.260–1.359× (+26.0%–+35.9%) |
+| `verify`         | 1.159–1.202× (+15.9%–+20.2%) | 1.160–1.203× (+16.0%–+20.3%) | 1.164–1.205× (+16.4%–+20.5%) |
+| `make_key`       | 1.294–1.386× (+29.4%–+38.6%) | 1.297–1.392× (+29.7%–+39.2%) | 1.297–1.436× (+29.7%–+43.6%) |
 
-#### Reading both tables ####
+#### Reading both tables
 
 The three columns are the three complete five-curve configurations (compiler
 `-O2` with `uECC_OPTIMIZATION_LEVEL=2`; compiler `-O3` with
@@ -190,7 +190,7 @@ stack, code size and per-configuration data for OPT03 are in
 historical record and methodology are in
 [`docs/qemu-performance.md`](docs/qemu-performance.md).
 
-#### Resources measured with table 1 ####
+#### Resources measured with table 1
 
 Over the same 150 main-matrix operator pairings (2 boards × 5 curves × 3
 configurations × 5 operations): virtual ticks fall in every pairing, by
@@ -211,7 +211,7 @@ its complete-ELF ROM load is unchanged (`22944` → `22944`). OPT03 is therefore
 *file* size also contains debug and symbol data that is never loaded; it is not
 loadable ROM or RAM and is not reported as such here.
 
-#### Where the overhead comes from ####
+#### Where the overhead comes from
 
 This is a source-level explanation of the shape of both tables, not a
 per-instruction profile. The historical upstream `541b3a7` multiplies with a co-Z
@@ -226,11 +226,11 @@ Three point-operation policies replace the previous single unconditional path. T
 policy is fixed by the call site — **never** selected from secret scalar bits or
 from the scalar's bit length:
 
-| policy | entry points | per-bit work |
-| --- | --- | --- |
+| policy  | entry points                                                                                                                                                                                                    | per-bit work                                                                                                                                                                                                                                                                                         |
+| ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | bounded | `compute_public`, `shared_secret`, `sign`, `make_key`; `0 < k < n` is validated and the point is a valid non-zero order-`n` point (`G`, or a validated public key) on a supported odd-order, cofactor-one curve | inside that proven call domain the running accumulator cannot equal the point being added, so the addition's doubling candidate is not computed; the outer accumulator doubling, the generic mixed addition, its opposite-point and infinity handling and the mask selection all still run every bit |
-| full | `uECC_point_mult`, i.e. the full-storage VLI API with arbitrary stored scalars | unconditionally computes the generic addition *and* the doubling candidate, then selects with masks; the bounded argument does not apply (for example to `n+2`) |
-| public | `verify` only | Uses the public intermediate-coordinate test H=0 and R=0 to decide whether to compute the doubling candidate; for finite inputs this is the equal-point case, while subsequent infinity masks retain priority. This is not a special case restricted to public keys Q=±G. |
+| full    | `uECC_point_mult`, i.e. the full-storage VLI API with arbitrary stored scalars                                                                                                                                  | unconditionally computes the generic addition *and* the doubling candidate, then selects with masks; the bounded argument does not apply (for example to `n+2`)                                                                                                                                      |
+| public  | `verify` only                                                                                                                                                                                                   | Uses the public intermediate-coordinate test H=0 and R=0 to decide whether to compute the doubling candidate; for finite inputs this is the equal-point case, while subsequent infinity masks retain priority. This is not a special case restricted to public keys Q=±G.                            |
 
 Counting high-level field multiply/square entries per main-loop bit: the
 `jacobian_add_mixed()` generic path is 3 `modSquare_fast` and 8 `modMult_fast`
@@ -238,10 +238,10 @@ calls (11 with `uECC_SQUARE_FUNC=0`, which makes every squaring a
 `uECC_vli_modMult_fast` call), and the curve doubling is 4M+4S = 8 for the a=-3
 curves and 3M+4S = 7 for secp256k1:
 
-| revision | private-domain entry points, per bit |
-| --- | --- |
+| revision                                  | private-domain entry points, per bit                         |
+| ----------------------------------------- | ------------------------------------------------------------ |
 | pre-optimization (`8a385c57` / `4d2f412`) | 8 + 8 + 11 = **27** (a=-3) / 7 + 7 + 11 = **25** (secp256k1) |
-| current (OPT03) | 8 + 11 = **19** (a=-3) / 7 + 11 = **18** (secp256k1) |
+| current (OPT03)                           | 8 + 11 = **19** (a=-3) / 7 + 11 = **18** (secp256k1)         |
 
 The documented step is therefore that OPT03 **removes** one doubling candidate per
 bit on the validated private paths (27 -> 19 for the a=-3 curves, 25 -> 18 for
@@ -278,7 +278,7 @@ hardware cycle count.
   variable-time secret-scalar fallback. Accurate shares would require finer
   profiling or ablation at equal correctness.
 
-#### Earlier revision comparison ####
+#### Earlier revision comparison
 
 The previous version of this section compared the then-current `4d2f412db6ae`
 against the historical `541b3a7`; that ratio ranged from 1.644× (`verify`, `-O2`) to
@@ -289,7 +289,7 @@ recorded, including per-cell ticks, code size, stack figures, the `mid`
 same library sources as `4d2f412`, that report's `worktree` column is exactly the
 pre-optimization baseline of table 1 above.
 
-#### Direct instruction-count verification ####
+#### Direct instruction-count verification
 
 A separate measurement counts guest instructions directly instead of simulated ticks
 and is deliberately kept in its own unit. `scripts/bench_qemu_instructions.py` freshly
@@ -321,13 +321,13 @@ the sign kept. The overall range over all 150 pairings is 1.159–1.436×. Range
 endpoints must not be multiplied or divided to derive a further ratio or an aggregate
 multiple.
 
-| operation | OPT03 / `541b3a7` instruction-count ratio, all 30 pairings |
-| --- | --- |
-| `compute_public` | 1.294–1.436× (+29.4%–+43.6%) |
-| `shared_secret` | 1.295–1.434× (+29.5%–+43.4%) |
-| `sign` | 1.260–1.359× (+26.0%–+35.9%) |
-| `verify` | 1.159–1.205× (+15.9%–+20.5%) |
-| `make_key` | 1.294–1.436× (+29.4%–+43.6%) |
+| operation        | OPT03 / `541b3a7` instruction-count ratio, all 30 pairings |
+| ---------------- | ---------------------------------------------------------- |
+| `compute_public` | 1.294–1.436× (+29.4%–+43.6%)                               |
+| `shared_secret`  | 1.295–1.434× (+29.5%–+43.4%)                               |
+| `sign`           | 1.260–1.359× (+26.0%–+35.9%)                               |
+| `verify`         | 1.159–1.205× (+15.9%–+20.5%)                               |
+| `make_key`       | 1.294–1.436× (+29.4%–+43.6%)                               |
 
 The direction agrees with the tick measurements: OPT03 is cheaper than the
 pre-optimization `8a385c57` (table 1 above and
@@ -344,7 +344,7 @@ Exact counts, the P-256 example, the calibration and the reproduction steps are 
 [`docs/instruction-comparison.md`](docs/instruction-comparison.md); the long tables
 are not duplicated here.
 
-### Compatibility and Security Notes ###
+### Compatibility and Security Notes
 
 Scalar multiplication keeps a fixed point-level schedule within each explicitly
 selected call policy, with no exceptional-secret-scalar fallback and no
@@ -398,7 +398,7 @@ Byte API buffers remain tightly packed and need no word padding, including the
 its legacy void API: it is not validation. Call `uECC_valid_public_key()` before
 using an untrusted decompressed point outside the validating ECDH/verify APIs.
 
-### Compilation Notes ###
+### Compilation Notes
 
  * Should compile with any C/C++ compiler that supports stdint.h (this includes Visual Studio 2013).
  * If you want to change the defaults for any of the uECC compile-time options (such as `uECC_OPTIMIZATION_LEVEL`), you must change them in your Makefile or similar so that uECC.c is compiled with the desired values (ie, compile uECC.c with `-DuECC_OPTIMIZATION_LEVEL=3` or whatever).
