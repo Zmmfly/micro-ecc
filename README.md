@@ -106,116 +106,209 @@ limitations and results.
 
 ### Performance impact ###
 
-The table below quantifies the simulated-tick overhead of the current revision
-(`worktree`, HEAD `4d2f412db6ae`) relative to the historical upstream
-`baseline` (`541b3a7`). `r` is the `worktree` tick count divided by the
-`baseline` tick count for the same board, curve, compiler optimization, library
-optimization, curve configuration and operation, and the extra overhead is
-`(r - 1) * 100%`, so `+100%` means the tick count doubled.
+Two comparisons are reported here, both in QEMU-simulated SysTick ticks under a
+fixed `-icount shift=0,align=off,sleep=off`. Both take the accepted OPT03 library
+as the numerator, measured under the bench runner's `worktree` label with the frozen
+`uECC.c` SHA-256
+`bf78fed69aa9cc60c88a732912de687b7b9db8ad999181cff85260285d6c77b4`. **Table 1**
+divides it by its pre-optimization baseline
+`8a385c57ae594bf3ccc0b3a61f78bd1baa4d269b`, whose library sources are identical to
+the historical `4d2f412db6ae`; **Table 2** divides it by the historical upstream
+`541b3a78026420a3e369c4c9281c396b5e531113`. **The two tables use different
+denominators** and are not one series: their aggregate range endpoints must not be
+multiplied or divided to derive a further ratio, and a column-to-column ratio
+difference must not be read as the absolute speed of a different optimization
+setting.
+
+#### Table 1: OPT03 relative to the pre-optimization baseline ####
+
+`r` is the OPT03 tick count divided by the pre-optimization tick count for the same
+board, curve, compiler optimization, library optimization, curve configuration and
+operation; the tick reduction is `(1 - r) * 100%`, so `0.700×` means 30.0% fewer
+ticks. The two figures of a cell are each printed in ascending order
+**independently**: the ratio range runs from the smallest to the largest ratio, and
+the reduction range runs from the smallest to the largest reduction (the figures in
+a pair therefore belong to opposite ends of the observed range).
 
 | operation | `-O2` / lib2 / all | `-O3` / lib2 / all | `-O3` / lib4 / all |
 | --- | --- | --- | --- |
-| `compute_public` | 1.810–2.004× (+81.0%–+100.4%) | 1.811–2.015× (+81.1%–+101.5%) | 1.811–2.114× (+81.1%–+111.4%) |
-| `shared_secret` | 1.811–2.007× (+81.1%–+100.7%) | 1.812–2.016× (+81.2%–+101.6%) | 1.812–2.115× (+81.2%–+111.5%) |
-| `sign` | 1.751–1.922× (+75.1%–+92.2%) | 1.745–1.925× (+74.5%–+92.5%) | 1.711–1.925× (+71.1%–+92.5%) |
-| `verify` | 1.644–1.707× (+64.4%–+70.7%) | 1.646–1.707× (+64.6%–+70.7%) | 1.649–1.716× (+64.9%–+71.6%) |
-| `make_key` | 1.809–2.003× (+80.9%–+100.3%) | 1.811–2.014× (+81.1%–+101.4%) | 1.811–2.114× (+81.1%–+111.4%) |
+| `compute_public` | 0.691–0.715× (28.5%–30.9% fewer) | 0.690–0.716× (28.4%–31.0% fewer) | 0.677–0.716× (28.4%–32.3% fewer) |
+| `shared_secret` | 0.691–0.715× (28.5%–30.9% fewer) | 0.691–0.716× (28.4%–30.9% fewer) | 0.678–0.716× (28.4%–32.2% fewer) |
+| `sign` | 0.705–0.727× (27.3%–29.5% fewer) | 0.706–0.729× (27.1%–29.4% fewer) | 0.706–0.736× (26.4%–29.4% fewer) |
+| `verify` | 0.699–0.717× (28.3%–30.1% fewer) | 0.699–0.718× (28.2%–30.1% fewer) | 0.694–0.718× (28.2%–30.6% fewer) |
+| `make_key` | 0.691–0.715× (28.5%–30.9% fewer) | 0.690–0.716× (28.4%–31.0% fewer) | 0.677–0.716× (28.4%–32.3% fewer) |
+
+#### Table 2: OPT03 relative to the historical upstream `541b3a7` ####
+
+`r` is the OPT03 tick count divided by the `541b3a7` tick count for the
+same board, curve, compiler optimization, library optimization, curve
+configuration and operation, and the printed change is `(r - 1) * 100%` **with its
+sign kept**: `+29.4%` means OPT03 needs 29.4% more ticks than the
+historical upstream for that pairing. Nothing in this table is pre-assumed to
+rise or fall.
+
+| operation | `-O2` / lib2 / all | `-O3` / lib2 / all | `-O3` / lib4 / all |
+| --- | --- | --- | --- |
+| `compute_public` | 1.294–1.386× (+29.4%–+38.6%) | 1.297–1.392× (+29.7%–+39.2%) | 1.297–1.436× (+29.7%–+43.6%) |
+| `shared_secret` | 1.295–1.388× (+29.5%–+38.8%) | 1.298–1.394× (+29.8%–+39.4%) | 1.298–1.434× (+29.8%–+43.4%) |
+| `sign` | 1.273–1.355× (+27.3%–+35.5%) | 1.271–1.359× (+27.1%–+35.9%) | 1.260–1.359× (+26.0%–+35.9%) |
+| `verify` | 1.159–1.202× (+15.9%–+20.2%) | 1.160–1.203× (+16.0%–+20.3%) | 1.164–1.205× (+16.4%–+20.5%) |
+| `make_key` | 1.294–1.386× (+29.4%–+38.6%) | 1.297–1.392× (+29.7%–+39.2%) | 1.297–1.436× (+29.7%–+43.6%) |
+
+#### Reading both tables ####
 
 The three columns are the three complete five-curve configurations (compiler
-`-O2` with `uECC_OPTIMIZATION_LEVEL=2`; compiler `-O3` with the library's default
-level; compiler `-O3` with `uECC_OPTIMIZATION_LEVEL=4`). Each cell is the
-observed range over the **10** pairings of that operation in that configuration
-(2 boards × 5 curves), not a single curve and not a hand-picked extreme. Each
-column uses that column's own `baseline` as the denominator, so the ratios must
-not be compared across columns to judge the absolute speed of the optimization
-settings: a higher optimization level can make **both** revisions faster while
-the `worktree`/`baseline` ratio still rises. For absolute tick counts and the
-speed trade-off, see `docs/qemu-performance.md`.
+`-O2` with `uECC_OPTIMIZATION_LEVEL=2`; compiler `-O3` with
+`uECC_OPTIMIZATION_LEVEL=2`, the library's default level; compiler `-O3` with
+`uECC_OPTIMIZATION_LEVEL=4`). Each cell is the observed range over the **10**
+pairings of that operation in that configuration (2 boards × 5 curves), not a
+single curve and not a hand-picked extreme. **Each table and each column uses its
+own denominator**, so ratios must not be compared across columns or across tables
+to judge absolute speed: a higher optimization level can make the compared
+revisions faster while the ratio between them still changes.
 
 The values are QEMU-simulated SysTick ticks under a fixed
 `-icount shift=0,align=off,sleep=off`, **not** real-silicon cycles, **not**
-latency or throughput, and a `+X%` figure is **not** a throughput regression
-percentage. Each cell covers the fixed dense vectors of that configuration
-(3 independent QEMU processes × 3 iterations per process); it is an observation
-range, not an average over all inputs and not a worst-case bound. Only ordinary
-operations that both revisions validate successfully are compared; the known
-`baseline` `d=1` failure (`compute_public_d1`) is excluded from every ratio. All
-five curves are compiled in, which is what makes the Cortex-M4
-`uECC_OPTIMIZATION_LEVEL=4` path effective; on the Cortex-M0 that level has no
-additional effect. Ratios are rounded to three decimals and percentages to one
-decimal. Full per-cell data, code size, stack figures and the secp256r1 `-Os`
-results are in [`docs/qemu-performance.md`](docs/qemu-performance.md).
+latency or throughput, and a percentage figure is **not** a throughput change. Each
+cell covers the fixed dense vectors of that configuration (3 independent QEMU
+processes × 3 iterations per process); it is an observation range, not an average
+over all inputs and not a worst-case bound. Only ordinary operations that both
+compared revisions validate successfully are used; the known `541b3a7` `d=1`
+failure (`compute_public_d1`) is excluded, and `compute_public_d1` /
+`verify_negative` never enter a ratio. All five curves are compiled into every
+build, which is what makes the Cortex-M4 `uECC_OPTIMIZATION_LEVEL=4` path
+effective; on the Cortex-M0 that level has no additional effect. Ratios are rounded
+to three decimals and percentages to one decimal.
+
+The P-256 `-Os` measurement and the supplementary builds with
+`uECC_ENABLE_VLI_API=1` are deliberately **not** part of either table, and the
+VLI-enabled figures are never mixed into the default-matrix cells. Per-cell ticks,
+stack, code size and per-configuration data for OPT03 are in
+[`docs/performance-optimization.md`](docs/performance-optimization.md); the
+historical record and methodology are in
+[`docs/qemu-performance.md`](docs/qemu-performance.md).
+
+#### Resources measured with table 1 ####
+
+Over the same 150 main-matrix operator pairings (2 boards × 5 curves × 3
+configurations × 5 operations): virtual ticks fall in every pairing, by
+**26.389%–32.292%**; the firmware-measured written-stack high-water falls by
+**248–552 B** on those pairings (the P-256 `-Os` measurement falls by 184–384 B
+against its own baseline); and static RAM is unchanged (`data`+`bss` identical
+before and after in every recorded build).
+
+Code size is not a uniform win, and the exceptions are stated rather than hidden.
+The `-O2`, `-O3` and `-O3`/lib4 builds reduce both object `text` and complete-ELF
+ROM load (`-O2`: -88 B on the Cortex-M0 and -36 B on the Cortex-M4; `-O3`:
+-512 B / -384 B; `-O3`/lib4: -512 B / -448 B). In contrast, the P-256 `-Os`
+measurement shows object `text` **+8 B** (Cortex-M0) and **+4 B** (Cortex-M4) with
+a complete-ELF ROM load of **+8 B** / **+4 B**, and the supplementary
+`uECC_ENABLE_VLI_API=1` Cortex-M4 `-O2` build shows object `text` **+4 B** while
+its complete-ELF ROM load is unchanged (`22944` → `22944`). OPT03 is therefore
+**not** a strict Pareto improvement across all configurations. The complete ELF
+*file* size also contains debug and symbol data that is never loaded; it is not
+loadable ROM or RAM and is not reported as such here.
 
 #### Where the overhead comes from ####
 
-This is a source-level explanation of the recorded ratios, not a per-instruction
-profile. The `baseline` multiplies with a co-Z Montgomery ladder whose per-bit body is
-`XYcZ_addC()` plus `XYcZ_add()`; the current revision instead uses complete Jacobian
-point operations with per-bit mask selection and adds explicit input validation. The
-timed region is the library call itself (`op->fn()` in `bench/qemu/bench.c`), so the new
-in-library validation is counted, while the harness's output checks and reporting are not.
+This is a source-level explanation of the shape of both tables, not a
+per-instruction profile. The historical upstream `541b3a7` multiplies with a co-Z
+Montgomery ladder whose per-bit body is `XYcZ_addC()` plus `XYcZ_add()`; the fixed
+revision lineage (`8a385c57` / `4d2f412` and OPT03) instead uses
+complete Jacobian point operations with per-bit mask selection and adds explicit
+input validation. The timed region is the library call itself (`op->fn()` in
+`bench/qemu/bench.c`), so in-library validation and point work are counted while
+the harness's output checks and reporting are not.
 
-| entry | source-level source of the extra work |
+Three point-operation policies replace the previous single unconditional path. The
+policy is fixed by the call site — **never** selected from secret scalar bits or
+from the scalar's bit length:
+
+| policy | entry points | per-bit work |
+| --- | --- | --- |
+| bounded | `compute_public`, `shared_secret`, `sign`, `make_key`; `0 < k < n` is validated and the point is a valid non-zero order-`n` point (`G`, or a validated public key) on a supported odd-order, cofactor-one curve | inside that proven call domain the running accumulator cannot equal the point being added, so the addition's doubling candidate is not computed; the outer accumulator doubling, the generic mixed addition, its opposite-point and infinity handling and the mask selection all still run every bit |
+| full | `uECC_point_mult`, i.e. the full-storage VLI API with arbitrary stored scalars | unconditionally computes the generic addition *and* the doubling candidate, then selects with masks; the bounded argument does not apply (for example to `n+2`) |
+| public | `verify` only | Uses the public intermediate-coordinate test H=0 and R=0 to decide whether to compute the doubling candidate; for finite inputs this is the equal-point case, while subsequent infinity masks retain priority. This is not a special case restricted to public keys Q=±G. |
+
+Counting high-level field multiply/square entries per main-loop bit: the
+`jacobian_add_mixed()` generic path is 3 `modSquare_fast` and 8 `modMult_fast`
+calls (11 with `uECC_SQUARE_FUNC=0`, which makes every squaring a
+`uECC_vli_modMult_fast` call), and the curve doubling is 4M+4S = 8 for the a=-3
+curves and 3M+4S = 7 for secp256k1:
+
+| revision | private-domain entry points, per bit |
 | --- | --- |
-| `compute_public`, `shared_secret`, `make_key`, `sign` | Per scalar bit, an outer `jacobian_double()` plus a `jacobian_add_mixed()` that unconditionally computes its own `jacobian_double()` candidate and then evaluates the generic addition together with the P+P, P+(-P), O+Q and P+O cases, selecting with masks — not simply "one double plus one add" per bit. |
-| `verify` | Shamir's trick (precomputed `G+Q`, at most one selected table addition per bit, loop length following the scalars) is replaced by a fixed full-width joint loop that may add `G` and `Q` separately, so up to two mixed additions per bit, each with a doubling candidate; `Q=±G` and intermediate infinity are handled explicitly. |
-| `shared_secret`, `verify` | `shared_secret` adds the private-key range check and a `uECC_valid_point()` check on the peer point; `verify` adds the `uECC_valid_point()` check on the public key. |
-| `sign` | New private-key range check, plus `r mod n` reduction with a non-zero check on the reduced value, and a new zero-`s` rejection; the nonce range check and the zero-`X` check already existed in `baseline`. |
+| pre-optimization (`8a385c57` / `4d2f412`) | 8 + 8 + 11 = **27** (a=-3) / 7 + 7 + 11 = **25** (secp256k1) |
+| current (OPT03) | 8 + 11 = **19** (a=-3) / 7 + 11 = **18** (secp256k1) |
 
-The `baseline` ladder body is 5 `modSquare_fast` and 9 `modMult_fast` calls per bit
-(`XYcZ_addC()` is 5M+3S and `XYcZ_add()` is 4M+2S), whereas the current
-`jacobian_add_mixed()` alone already contains 3 `modSquare_fast` and 8
-`modMult_fast` calls plus a doubling, before the outer doubling and the mask selections.
-Those extra field operations and the complete exception handling are the structurally
-confirmable part of the increment.
+The documented step is therefore that OPT03 **removes** one doubling candidate per
+bit on the validated private paths (27 -> 19 for the a=-3 curves, 25 -> 18 for
+secp256k1), leaving the remaining per-bit doubling, addition, infinity/opposite
+handling and mask selection in place, and additionally makes accumulator doubling
+in place: `jacobian_double(out, p)` now accepts `out == p`, so the
+scalar-multiplication accumulator and `verify`'s accumulator no longer need a
+separate `doubled` temporary or a post-doubling copy.
+These counts are main-loop source call counts only: initialization,
+`jacobian_from_affine()`, `jacobian_to_affine()` and the modular inversion are
+excluded, modular add/sub and the mask selects are not counted, and a call-count
+ratio must not be converted into a timing ratio, a contribution share or a
+hardware cycle count.
 
-Counting those high-level field multiply/square entries per main-loop bit, the ladder's
-14 (9M+5S) becomes 16M+11S = 27 for the a=-3 curves (two `jacobian_double()` of 4M+4S each
-plus the generic `jacobian_add_mixed()` of 8M+3S) and 14M+11S = 25 for secp256k1
-(`double_jacobian_secp256k1` is 3M+4S); because `uECC_SQUARE_FUNC=0` turns each squaring
-into a `uECC_vli_modMult_fast` call, S counts as one M. That 14 -> 27 (14 -> 25 on
-secp256k1) per-bit count shows the main-loop field work nearly doubling, but a call-count
-ratio must not be converted into a timing ratio or a contribution share, and it counts
-main-loop source calls only: initialization, `jacobian_from_affine()`, `jacobian_to_affine()` and
-the modular inversion are excluded, modular add/sub and the mask selects are not counted,
-and it is neither a hardware cycle count nor a measured share of the times in the table
-above.
+- The validation work inside the timed region (`uECC_valid_point()` on the
+  peer/public point, the private-key range check, the `r mod n` reduction with its
+  non-zero check, the zero-`s` rejection) is real library cost, but no ablation
+  separated its share from the point-operation work, so no percentage and no single
+  dominant cause is claimed. The nonce range check and the zero-`X` check already
+  existed in the historical upstream. `verify` still has the smallest ratio of the
+  five operations in table 2, so its range must not be attributed to input
+  validation.
+- Complete point operations use more `JacobianPoint` locals, scratch arrays, mask
+  selects and copies, while in-place doubling removes one temporary; the net effect
+  is the measured stack *decrease* in table 1's measurement, not a predicted figure.
+- Not covered by these tables: `uECC_sign_deterministic` (RFC 6979 HMAC/nonce
+  canonicalization is not an explanation of the ordinary `sign` row), and the native
+  little-endian packing fix, which cannot contribute here because the benchmark
+  builds use the big-endian default (`uECC_VLI_NATIVE_LITTLE_ENDIAN=0`). Checks or
+  output handling outside the timed region are harness cost, not library cost.
+- Retained conclusion: a fixed point-operation schedule is not an overall
+  constant-time guarantee, and speed must not be recovered by restoring incomplete
+  point operations (the co-Z ladder's degenerate-point failures) or a
+  variable-time secret-scalar fallback. Accurate shares would require finer
+  profiling or ablation at equal correctness.
 
-- The extra validation is real in-library work inside the timed region, but no ablation
-  separated its share from the point-operation rewrite, so no percentage and no single
-  dominant cause is claimed. In particular, `verify` has the smallest ratio of the five
-  (1.64–1.72×), so the whole 1.6–2.x range must not be attributed to input validation.
-- More `JacobianPoint` locals, scratch arrays, mask selects and copies raise stack use and
-  data movement; the recorded `O2`/`lib2` builds also show a larger `uECC` code size and a
-  larger largest single frame than `baseline` (see
-  [`docs/qemu-performance.md`](docs/qemu-performance.md)). Register pressure/spilling and
-  memory traffic are *possible* contributors and were **not** profiled separately, so they
-  are not a measured attribution.
-- The boundary fix turned an exceptional-only fallback (the `mid` revision's
-  `binary_double_and_add()` for problematic scalars) into one unified path, so ordinary
-  valid inputs now also pay the full candidate cost; that is why ordinary-input benchmarks
-  regress. Calling this the "main source" is a source-structure judgement, not a per-item
-  hardware cycle profile.
-- Not covered by this table: `uECC_sign_deterministic` (RFC 6979 HMAC/nonce
-  canonicalization is not an explanation of the ordinary `sign` row). The native
-  little-endian packing fix is not the source of these numbers either, because the
-  benchmark builds use the big-endian default (`uECC_VLI_NATIVE_LITTLE_ENDIAN=0`). Checks
-  or output handling outside the timed region are harness cost, not library cost.
-- Retained conclusion: a fixed point-operation schedule is not an overall constant-time
-  guarantee, and speed must not be recovered by restoring incomplete point operations
-  (the co-Z ladder's degenerate-point failures) or a variable-time secret-scalar fallback.
-  Accurate shares require finer profiling or ablation at equal correctness; this section
-  asserts no absolute performance number beyond the measured table above.
+#### Earlier revision comparison ####
+
+The previous version of this section compared the then-current `4d2f412db6ae`
+against the historical `541b3a7`; that ratio ranged from 1.644× (`verify`, `-O2`) to
+2.115× (`shared_secret`, `-O3`/lib4). Those numbers are unchanged and remain fully
+recorded, including per-cell ticks, code size, stack figures, the `mid`
+(`7429e1603d51`) column and the `-Os` trade-off, in
+[`docs/qemu-performance.md`](docs/qemu-performance.md). Because `8a385c57` has the
+same library sources as `4d2f412`, that report's `worktree` column is exactly the
+pre-optimization baseline of table 1 above.
 
 ### Compatibility and Security Notes ###
 
-All scalar-multiplication entry points use the same fixed point-operation
-schedule. Each bit computes both doubling and addition candidates and selects
-with masks. Equal points, opposite points and infinity are handled explicitly;
-there is no exceptional-secret-scalar fallback or scalar-indexed point table.
-Random initial Jacobian coordinates are retained when an RNG is configured.
-Verification handles `Q=G`, `Q=-G` and intermediate infinity without incomplete
-co-Z precomputation. ECDH and verification reject invalid public points.
+Scalar multiplication keeps a fixed point-level schedule within each explicitly
+selected call policy, with no exceptional-secret-scalar fallback and no
+scalar-indexed point table. The policy is fixed by the call site and is never
+derived from the scalar. Secret scalars use the bounded policy: `compute_public`,
+`shared_secret`, `sign` and `make_key` run with a validated `0 < k < n` and a valid
+non-zero order-`n` point (`G`, or a validated public key) on a supported odd-order,
+cofactor-one curve, and inside that proven domain the accumulator cannot equal the
+point being added, so the addition's doubling candidate is omitted. Every bit still
+doubles the accumulator and still runs the generic mixed
+addition with its opposite-point and infinity handling and the mask selection; no
+point-level work is skipped per secret bit, and the omission is a property of the
+validated call domain, not a statement about arbitrary inputs. `uECC_point_mult`,
+the full-storage VLI API, is a deliberately different policy: it accepts arbitrary
+stored scalars (for example `n+2`), so it computes both candidates
+unconditionally. Verification uses its own public policy: it computes its extra
+candidate on demand from the public intermediate-coordinate relation, handles the
+equal-point, opposite-point and infinity cases completely, and does not restore an
+incomplete co-Z precomputation. Random initial Jacobian coordinates and signing
+inverse blinding are retained when an RNG is configured. ECDH and verification
+reject invalid public points.
 
 **This is not an overall constant-time guarantee.** Field arithmetic, curve
 reduction, doubling internals and modular inversion still have data-dependent
@@ -225,11 +318,17 @@ RNG, coordinate and inverse blinding are unavailable. Passing functional tests,
 ASan or UBSan does not establish resistance to timing, cache, power or fault
 attacks. Use an independently audited implementation when those properties are
 required; leaking a signing nonce can compromise the long-term private key.
-The more complete point operations also increase stack use and execution time;
-measure both on the actual MCU/toolchain before deployment.
+The complete point operations still cost more time and stack than the historical
+upstream `541b3a7` (table 2 above); relative to the pre-optimization revision
+they reduce both in the recorded QEMU measurement. Re-measure both on the actual
+MCU/toolchain before deployment.
 
 Deterministic signing now uses RFC 6979 `int2octets`, `bits2octets` and big-endian
 candidate decoding. **Its output changes from the former RFC-6979-like algorithm.**
+The signing guards are unchanged by this optimization: the private-key range
+check, the `r mod n` reduction with a non-zero check on the reduced value and the
+zero-`s` rejection are still present (the nonce range check and the zero-`X` check
+already existed in the historical upstream).
 Native little-endian mode changes the public API byte order only; HMAC inputs
 and hash-callback outputs use the canonical RFC/digest octet encoding. RNG
 failures abort signing rather than silently selecting a different deterministic

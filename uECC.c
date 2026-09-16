@@ -802,7 +802,9 @@ static void jacobian_from_affine(JacobianPoint *out, const uECC_word_t *point,
 }
 
 /* Always execute the curve doubling, including when p is infinity. Substitute
-   the valid generator for infinity, then mask the dummy result away. */
+   the valid generator for infinity, then mask the dummy result away.
+   out may equal p: infinity is cached before the independent coordinate selects,
+   and the curve doubling itself operates in place. */
 static void jacobian_double(JacobianPoint *out, const JacobianPoint *p, uECC_Curve curve) {
     uECC_word_t one[uECC_MAX_WORDS] = {1};
     uECC_word_t infinity = uECC_vli_isZero(p->z, curve->num_words);
@@ -820,21 +822,26 @@ static void jacobian_double(JacobianPoint *out, const JacobianPoint *p, uECC_Cur
     }
 }
 
-/* Complete handling around the standard mixed Jacobian addition formula.
-   Compute generic addition AND doubling every time, then select P+P, P+(-P),
-   O+Q and P+O with masks. out must not alias p; qj represents affine q (possibly
-   randomized with an initial Z) and is selected when p is infinity. */
+/* The policy is fixed by the caller, never selected from secret scalar bits. */
+typedef enum {
+    mixed_full,      /* Arbitrary VLI scalars: always compute doubling too. */
+    mixed_bounded,   /* Validated k < n: the input to addition cannot equal q. */
+    mixed_public    /* Verification only: exceptional inputs may branch. */
+} MixedPolicy;
+
+/* Standard mixed addition with complete infinity/opposite-point handling. Full mode
+   also computes the doubling candidate unconditionally; public mode computes
+   it only on equality. Bounded mode requires the invariant proved below.
+   out must not alias p. qj represents affine q, possibly with a randomized Z. */
 static void jacobian_add_mixed(JacobianPoint *out, const JacobianPoint *p,
                                const uECC_word_t *q, const JacobianPoint *qj,
-                               uECC_Curve curve) {
-    JacobianPoint doubled, zero;
+                               MixedPolicy policy, uECC_Curve curve) {
+    JacobianPoint doubled;
     uECC_word_t h[uECC_MAX_WORDS], r[uECC_MAX_WORDS];
     uECC_word_t t3[uECC_MAX_WORDS], t4[uECC_MAX_WORDS], t5[uECC_MAX_WORDS];
     uECC_word_t same_x, same_y;
     wordcount_t nw = curve->num_words;
 
-    jacobian_double(&doubled, p, curve);
-    jacobian_clear(&zero, curve);
     uECC_vli_modSquare_fast(h, p->z, curve);
     uECC_vli_modMult_fast(r, q, h, curve);             /* U2 */
     uECC_vli_modMult_fast(t3, h, p->z, curve);
@@ -857,8 +864,13 @@ static void jacobian_add_mixed(JacobianPoint *out, const JacobianPoint *p,
     uECC_vli_modSub(out->y, t3, t4, curve->p, nw);
     uECC_vli_modMult_fast(out->z, h, p->z, curve);
 
-    jacobian_select(out, out, &zero, same_x, curve);
-    jacobian_select(out, out, &doubled, same_x & same_y, curve);
+    /* H=0 already gives Z3=0, the internal infinity representation; its X/Y
+       need not be zero. All consumers test Z, and affine export masks X/Y.
+       Equal points alone require replacing that infinity with doubling. */
+    if (policy == mixed_full || (policy == mixed_public && (same_x & same_y))) {
+        jacobian_double(&doubled, p, curve);
+        jacobian_select(out, out, &doubled, same_x & same_y, curve);
+    }
     jacobian_select(out, out, qj, uECC_vli_isZero(p->z, nw), curve);
     jacobian_select(out, out, p, EccPoint_isZero(q, curve), curve);
 }
@@ -882,18 +894,24 @@ static void jacobian_to_affine(uECC_word_t *out, const JacobianPoint *p, uECC_Cu
 /* Fixed point-operation schedule for ALL scalars, with no exceptional-scalar
    fallback and no scalar-indexed point table. This is NOT an overall constant-
    time guarantee: field arithmetic, inversion and generated machine code still
-   require a separate side-channel audit. result may overlap point or scalar. */
+   require a separate side-channel audit. result may overlap point or scalar.
+   mixed_bounded is used ONLY with validated 0 < k < n, odd n, and a valid
+   nonzero point of order n (G, or a validated point on a cofactor-one curve).
+   Before each addition, D=[2*prefix]P, with prefix a proper binary prefix of k.
+   Thus 0 <= 2*prefix <= 2*floor(k/2) < n. Since n is odd and 2*prefix is even,
+   it cannot equal 1 modulo n: D != P. Infinity and D=-P still need masks.
+   The full-storage VLI API explicitly uses mixed_full, regardless of bit size. */
 static void EccPoint_mult(uECC_word_t *result, const uECC_word_t *point,
                           const uECC_word_t *scalar, const uECC_word_t *initial_Z,
-                          bitcount_t num_bits, uECC_Curve curve) {
-    JacobianPoint r, doubled, added, base;
+                          bitcount_t num_bits, MixedPolicy policy, uECC_Curve curve) {
+    JacobianPoint r, added, base;
     bitcount_t i;
     jacobian_clear(&r, curve);
     jacobian_from_affine(&base, point, initial_Z, curve);
     for (i = num_bits - 1; i >= 0; --i) {
-        jacobian_double(&doubled, &r, curve);
-        jacobian_add_mixed(&added, &doubled, point, &base, curve);
-        jacobian_select(&r, &doubled, &added, !!uECC_vli_testBit(scalar, i), curve);
+        jacobian_double(&r, &r, curve);
+        jacobian_add_mixed(&added, &r, point, &base, policy, curve);
+        jacobian_select(&r, &r, &added, !!uECC_vli_testBit(scalar, i), curve);
     }
     jacobian_to_affine(result, &r, curve);
 }
@@ -933,7 +951,7 @@ static uECC_word_t EccPoint_compute_public_key(uECC_word_t *result,
         return 0;
     }
     EccPoint_mult(result, curve->G, private_key,
-                  g_rng_function ? initial_Z : 0, curve->num_n_bits, curve);
+                  g_rng_function ? initial_Z : 0, curve->num_n_bits, mixed_bounded, curve);
     return !EccPoint_isZero(result, curve);
 }
 
@@ -1046,7 +1064,8 @@ int uECC_shared_secret(const uint8_t *public_key, const uint8_t *private_key,
     if (g_rng_function && !uECC_generate_random_int(initial_Z, curve->p, nw)) {
         return 0;
     }
-    EccPoint_mult(pub, pub, priv, g_rng_function ? initial_Z : 0, curve->num_n_bits, curve);
+    EccPoint_mult(pub, pub, priv, g_rng_function ? initial_Z : 0,
+                  curve->num_n_bits, mixed_bounded, curve);
     if (EccPoint_isZero(pub, curve)) {
         return 0;
     }
@@ -1189,7 +1208,8 @@ static int uECC_sign_with_k_internal(const uint8_t *private_key,
     if (g_rng_function && !uECC_generate_random_int(tmp, curve->p, num_words)) {
         return -1;
     }
-    EccPoint_mult(p, curve->G, k, g_rng_function ? tmp : 0, curve->num_n_bits, curve);
+    EccPoint_mult(p, curve->G, k, g_rng_function ? tmp : 0,
+                  curve->num_n_bits, mixed_bounded, curve);
     if (EccPoint_isZero(p, curve)) {
         return 0;
     }
@@ -1404,7 +1424,7 @@ int uECC_verify(const uint8_t *public_key, const uint8_t *message_hash,
     uECC_word_t u1[uECC_MAX_WORDS], u2[uECC_MAX_WORDS], inverse[uECC_MAX_WORDS];
     uECC_word_t r[uECC_MAX_WORDS] = {0}, s[uECC_MAX_WORDS] = {0};
     uECC_word_t pub[uECC_MAX_WORDS * 2], result[uECC_MAX_WORDS * 2] = {0};
-    JacobianPoint acc, doubled, added, generator, peer;
+    JacobianPoint acc, added, generator, peer;
     wordcount_t nw = curve->num_words, nnw = BITS_TO_WORDS(curve->num_n_bits);
     bitcount_t i;
 
@@ -1427,14 +1447,13 @@ int uECC_verify(const uint8_t *public_key, const uint8_t *message_hash,
     jacobian_from_affine(&generator, curve->G, 0, curve);
     jacobian_from_affine(&peer, pub, 0, curve);
     for (i = curve->num_n_bits - 1; i >= 0; --i) {
-        jacobian_double(&doubled, &acc, curve);
-        jacobian_copy(&acc, &doubled, curve);
+        jacobian_double(&acc, &acc, curve);
         if (uECC_vli_testBit(u1, i)) {
-            jacobian_add_mixed(&added, &acc, curve->G, &generator, curve);
+            jacobian_add_mixed(&added, &acc, curve->G, &generator, mixed_public, curve);
             jacobian_copy(&acc, &added, curve);
         }
         if (uECC_vli_testBit(u2, i)) {
-            jacobian_add_mixed(&added, &acc, pub, &peer, curve);
+            jacobian_add_mixed(&added, &acc, pub, &peer, mixed_public, curve);
             jacobian_copy(&acc, &added, curve);
         }
     }
@@ -1513,7 +1532,7 @@ void uECC_point_mult(uECC_word_t *result, const uECC_word_t *point,
        and values above n. Multiplication naturally reduces valid subgroup
        points modulo their order, without truncating the scalar's high bits. */
     EccPoint_mult(result, point, scalar, 0,
-                  BITS_TO_WORDS(curve->num_n_bits) * uECC_WORD_BITS, curve);
+                  BITS_TO_WORDS(curve->num_n_bits) * uECC_WORD_BITS, mixed_full, curve);
 }
 
 #endif /* uECC_ENABLE_VLI_API */

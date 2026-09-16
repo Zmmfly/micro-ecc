@@ -201,7 +201,7 @@ std::vector<uint8_t> RawSignature(const ReferenceSignature &signature,
 
 std::vector<uECC_word_t> NativeScalar(const Integer &value, uECC_Curve curve) {
     const unsigned word_count = uECC_curve_num_n_words(curve);
-    const unsigned byte_count = uECC_curve_num_n_bytes(curve);
+    const unsigned byte_count = word_count * sizeof(uECC_word_t);
     std::vector<uECC_word_t> result(word_count);
     const std::vector<uint8_t> bytes = Encode(value, byte_count);
     uECC_vli_bytesToNative(result.data(), bytes.data(), bytes.size());
@@ -565,13 +565,28 @@ TEST(EdgeCases, VliPointMultiplicationBoundariesAndInPlaceAliasMatchCryptoPP) {
         params.Initialize(curve_case.oid);
         const Integer n = params.GetSubgroupOrder();
         const unsigned point_words = 2 * uECC_curve_num_words(curve_case.curve);
-        const std::array<std::pair<const char *, Integer>, 5> scalars = {{
+        const unsigned scalar_bits =
+            uECC_curve_num_n_words(curve_case.curve) * sizeof(uECC_word_t) * 8;
+        const Integer storage_limit = Integer::Power2(scalar_bits);
+        std::vector<std::pair<const char *, Integer>> scalars = {
             {"0", Integer::Zero()},
             {"1", Integer::One()},
+            {"2", Integer::Two()},
+            {"n-2", n - 2},
             {"n-1", n - 1},
             {"n", n},
             {"n+1", n + 1},
-        }};
+            {"n+2", n + 2},
+            {"storage-high-bit", Integer::Power2(scalar_bits - 1)},
+            {"storage-max", storage_limit - 1},
+        };
+        for (const auto &extra : std::vector<std::pair<const char *, Integer>>{
+                 {"2n-1", 2 * n - 1}, {"2n", 2 * n}, {"2n+1", 2 * n + 1},
+                 {"4n+2", 4 * n + 2}}) {
+            if (extra.second < storage_limit) {
+                scalars.push_back(extra);
+            }
+        }
 
         for (const auto &entry : scalars) {
             SCOPED_TRACE(entry.first);
@@ -586,6 +601,15 @@ TEST(EdgeCases, VliPointMultiplicationBoundariesAndInPlaceAliasMatchCryptoPP) {
             std::vector<uECC_word_t> alias(uECC_curve_G(curve_case.curve),
                                            uECC_curve_G(curve_case.curve) + point_words);
             uECC_point_mult(alias.data(), alias.data(), scalar.data(), curve_case.curve);
+
+            std::vector<uECC_word_t> scalar_alias(std::max<size_t>(point_words, scalar.size()));
+            std::copy(scalar.begin(), scalar.end(), scalar_alias.begin());
+            uECC_point_mult(scalar_alias.data(), uECC_curve_G(curve_case.curve),
+                            scalar_alias.data(), curve_case.curve);
+            std::vector<uECC_word_t> infinity(point_words, 0), infinity_result(point_words, 1);
+            uECC_point_mult(infinity_result.data(), infinity.data(), scalar.data(), curve_case.curve);
+            EXPECT_TRUE(IsNativeInfinity(infinity_result.data(), curve_case.curve));
+            EXPECT_EQ(scalar_alias, result);
 
             if (reduced.IsZero()) {
                 EXPECT_TRUE(IsNativeInfinity(result.data(), curve_case.curve));
@@ -793,6 +817,92 @@ TEST(EdgeCases, VliPseudoRandomPointMultiplicationUsesBigEndianExports) {
                       PublicKeyBytes(expected,
                                      uECC_curve_num_bytes(curve_case.curve)));
         }
+    }
+}
+
+TEST(EdgeCases, BoundedSecretMultiplicationMatchesIndependentRandomPoints) {
+    // A non-unit projective Z checks that the leading-zero infinity selection
+    // keeps the randomized base. This callback is for tests, not entropy.
+    const auto seven_rng = +[](uint8_t *destination, unsigned size) -> int {
+        const uECC_word_t seven = 7;
+        std::memset(destination, 0, size);
+        std::memcpy(destination, &seven, std::min<size_t>(size, sizeof(seven)));
+        return 1;
+    };
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const size_t bytes = uECC_curve_num_bytes(curve_case.curve);
+        for (unsigned round = 0; round < 3; ++round) {
+            std::array<uint8_t, SHA256::DIGESTSIZE> digest{};
+            const std::string seed = std::string(curve_case.name) + "-bounded-" +
+                                     std::to_string(round);
+            SHA256().CalculateDigest(digest.data(),
+                reinterpret_cast<const uint8_t *>(seed.data()), seed.size());
+            const Integer d = Decode(digest.data(), digest.size()) % (n - 1) + 1;
+            const ECP::Point point = params.ExponentiateBase(d);
+            const auto public_key = ApiPublicKeyBytes(point, bytes);
+            for (const Integer &k : std::vector<Integer>{Integer::One(), Integer::Two(),
+                                                        n - 2, n - 1, d}) {
+                const auto private_key = ApiInteger(k, uECC_curve_num_n_bytes(curve_case.curve));
+                const auto expected = params.GetCurve().Multiply(k, point);
+                for (uECC_RNG_Function rng : {uECC_RNG_Function(nullptr), seven_rng}) {
+                    ScopedRng scoped_rng(rng);
+                    std::vector<uint8_t> secret(bytes), computed(2 * bytes);
+                    ASSERT_EQ(uECC_shared_secret(public_key.data(), private_key.data(),
+                                                 secret.data(), curve_case.curve), 1);
+                    EXPECT_EQ(secret, ApiInteger(expected.x, bytes));
+                    ASSERT_EQ(uECC_compute_public_key(private_key.data(), computed.data(),
+                                                      curve_case.curve), 1);
+                    EXPECT_EQ(computed, ApiPublicKeyBytes(params.ExponentiateBase(k), bytes));
+                }
+            }
+        }
+    }
+}
+
+TEST(EdgeCases, PublicMixedAdditionHandlesEqualityAndOppositePoints) {
+    ScopedRng no_rng(nullptr);
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const size_t bytes = uECC_curve_num_bytes(curve_case.curve);
+        const Integer n = params.GetSubgroupOrder();
+        // d=1, k=2, e=r gives s=r, hence u1=u2=1. Verification must
+        // explicitly add G+G, not just ordinary unequal mixed additions.
+        const Integer r = params.ExponentiateBase(Integer::Two()).x % n;
+        ASSERT_LE(r.ByteCount(), bytes);
+        const auto hash = EncodeBits2IntInput(r, uECC_curve_num_n_bits(curve_case.curve),
+                                              uECC_curve_num_n_bytes(curve_case.curve));
+        const ReferenceSignature signature{r, r};
+        const auto raw = RawSignature(signature, bytes);
+        const auto generator = params.GetSubgroupGenerator();
+        const auto positive = ApiPublicKeyBytes(generator, bytes);
+        const auto negative_point = params.GetCurve().Inverse(generator);
+        const auto negative = ApiPublicKeyBytes(negative_point, bytes);
+        ASSERT_TRUE(CryptoPPVerify(params, generator, r, signature));
+        ASSERT_FALSE(CryptoPPVerify(params, negative_point, r, signature));
+        EXPECT_EQ(uECC_verify(positive.data(), hash.data(), hash.size(), raw.data(),
+                              curve_case.curve), 1);
+        EXPECT_EQ(uECC_verify(negative.data(), hash.data(), hash.size(), raw.data(),
+                              curve_case.curve), 0);
+
+        // u1=3, u2=2, Q=-G: the high bit adds G+(-G), producing infinity
+        // with potentially nonzero internal X/Y; the next bit must recover G.
+        const Integer recover_r = generator.x % n;
+        const Integer recover_s = a_times_b_mod_c(recover_r, Integer::Two().InverseMod(n), n);
+        const Integer recover_e = (3 * recover_s) % n;
+        ASSERT_LE(recover_s.ByteCount(), bytes);
+        const ReferenceSignature recover_signature{recover_r, recover_s};
+        ASSERT_TRUE(CryptoPPVerify(params, negative_point, recover_e, recover_signature));
+        const auto recover_raw = RawSignature(recover_signature, bytes);
+        const auto recover_hash = EncodeBits2IntInput(recover_e,
+            uECC_curve_num_n_bits(curve_case.curve), uECC_curve_num_n_bytes(curve_case.curve));
+        EXPECT_EQ(uECC_verify(negative.data(), recover_hash.data(), recover_hash.size(),
+                              recover_raw.data(), curve_case.curve), 1);
     }
 }
 
