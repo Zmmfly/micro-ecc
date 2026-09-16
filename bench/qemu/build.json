@@ -1,0 +1,36 @@
+{
+  "_comment": "Bare-metal QEMU benchmark firmware manifest consumed by scripts/bench_qemu.py. Sources and linker_scripts are relative to the directory containing this file (bench/qemu). The runner compiles the sources in order with -I<firmware dir> -I<exported revision dir>, appends -lgcc last, and selects the linker script by board name.",
+  "fw_ver": 1,
+  "sources": ["bench.c", "startup.c", "stack_probe.S"],
+  "cflags": [
+    "-std=c99",
+    "-mthumb",
+    "-ffreestanding",
+    "-fomit-frame-pointer",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-Wall",
+    "-Wextra"
+  ],
+  "defines": [],
+  "runner_defines": ["BENCH_CURVE_ID=<1..5>", "BENCH_ITERATIONS=<n>"],
+  "runner_defines_note": "The runner must pass both explicitly for every matrix cell so the reported curve label cannot disagree with the compiled curve. bench.c falls back to BENCH_CURVE_ID=4 / BENCH_ITERATIONS=3 only when neither is supplied.",
+  "linker_scripts": {
+    "microbit": "microbit.ld",
+    "mps2-an386": "mps2-an386.ld"
+  },
+  "ldflags": ["-nostdlib", "-nostartfiles", "-Wl,--gc-sections"],
+  "curve_ids": {
+    "1": "secp160r1",
+    "2": "secp192r1",
+    "3": "secp224r1",
+    "4": "secp256r1",
+    "5": "secp256k1"
+  },
+  "exit_status": {
+    "0": "all five operations correct",
+    "2": "at least one operation failed correctness verification",
+    "3": "stack paint/canary overflow",
+    "4": "hard fault"
+  }
+}
