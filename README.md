@@ -118,7 +118,9 @@ the historical `4d2f412db6ae`; **Table 2** divides it by the historical upstream
 denominators** and are not one series: their aggregate range endpoints must not be
 multiplied or divided to derive a further ratio, and a column-to-column ratio
 difference must not be read as the absolute speed of a different optimization
-setting.
+setting. A third measurement, in a deliberately different unit (guest instruction
+counts rather than ticks), is reported in *Direct instruction-count verification*
+below.
 
 #### Table 1: OPT03 relative to the pre-optimization baseline ####
 
@@ -286,6 +288,61 @@ recorded, including per-cell ticks, code size, stack figures, the `mid`
 [`docs/qemu-performance.md`](docs/qemu-performance.md). Because `8a385c57` has the
 same library sources as `4d2f412`, that report's `worktree` column is exactly the
 pre-optimization baseline of table 1 above.
+
+#### Direct instruction-count verification ####
+
+A separate measurement counts guest instructions directly instead of simulated ticks
+and is deliberately kept in its own unit. `scripts/bench_qemu_instructions.py` freshly
+exports, cross-compiles and runs the historical upstream `541b3a7` and the OPT03
+commit `674b800`; it is **not** a conversion of the tick tables above. It covers
+2 boards × 5 curves × the three `all` profiles (`-O2`/lib2, `-O3`/lib2, `-O3`/lib4)
+= 60 build cells and 180 independent QEMU processes with 3 iterations each. All five
+ordinary operations passed their independent fixture checks in every run, and the
+repeats of a cell agreed on the same ELF window. The 30 correctness-only `d=1`
+diagnostic rows are excluded: the original revision fails that fixture there, and
+those rows carry no ratio at all.
+
+The number is a TCG instruction-start event / attributed instruction slot count
+between two marker instructions. The window is the complete op wrapper + uECC public
+API + every dynamically executed callee including the callee's own return; the newly
+added thunk prologue/epilogue and the markers themselves are outside it. It is **not**
+an MCU cycle count, **not** a pipeline-retired count, **not** host time, and it is
+**not** derived from ticks. On ARMv7-M an instruction skipped by a false `IT`
+condition inside an executed translation block is still counted (calibration
+`cal_cond` measured 7 of 7 static instructions); Cortex-M0 has no `IT`. The dynamic
+size of that effect is not quantified, so a difference between the two boards'
+ratios must **not** be used to estimate an upper bound for it.
+
+Each cell aggregates that operation's 30 pairings across the 3 profiles, the 2 boards and
+the 5 curves, with the original and OPT03 measured under the same configuration within
+each pairing; the ratio and its percentage belong to
+the same pairing and are rounded to three decimals and one decimal respectively, with
+the sign kept. The overall range over all 150 pairings is 1.159–1.436×. Range
+endpoints must not be multiplied or divided to derive a further ratio or an aggregate
+multiple.
+
+| operation | OPT03 / `541b3a7` instruction-count ratio, all 30 pairings |
+| --- | --- |
+| `compute_public` | 1.294–1.436× (+29.4%–+43.6%) |
+| `shared_secret` | 1.295–1.434× (+29.5%–+43.4%) |
+| `sign` | 1.260–1.359× (+26.0%–+35.9%) |
+| `verify` | 1.159–1.205× (+15.9%–+20.5%) |
+| `make_key` | 1.294–1.436× (+29.4%–+43.6%) |
+
+The direction agrees with the tick measurements: OPT03 is cheaper than the
+pre-optimization `8a385c57` (table 1 above and
+[`docs/performance-optimization.md`](docs/performance-optimization.md)), while against
+the historical upstream `541b3a7` it still needs more instruction events on these
+ordinary valid inputs in order to keep the completeness fixes and the current
+implementation constraints. This run measured only `541b3a7` and OPT03, so the
+reduction relative to `8a385c57` remains established by the tick measurements, not by
+these counts. The extra work must not be attributed entirely to input validation. The
+counts come from fixed dense vectors; they are not an average over all inputs, not a
+worst case, and they support no real-silicon cycle claim.
+
+Exact counts, the P-256 example, the calibration and the reproduction steps are in
+[`docs/instruction-comparison.md`](docs/instruction-comparison.md); the long tables
+are not duplicated here.
 
 ### Compatibility and Security Notes ###
 
