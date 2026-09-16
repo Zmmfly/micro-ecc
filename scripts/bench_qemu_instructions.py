@@ -1310,7 +1310,7 @@ def write_report(path, results, summary, argv):
         "when they execute, so it is not a pure API arithmetic cost.")
     add("")
 
-    Path(path).write_text("\n".join(lines) + "\n")
+    Path(path).write_text("\n".join(lines).rstrip("\n") + "\n")
     return lines
 
 

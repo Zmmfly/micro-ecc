@@ -407,4 +407,3 @@ What the two agree on qualitatively is the direction: the OPT03 revision execute
 - The plugin's wall-time cost was observed once with and once without the plugin (section 6); that bounds the run budget but is not a precise overhead measurement.
 - The edge operation `compute_public_d1` is measured too, but it is correctness-only and is excluded from the performance comparison; on the original revision it is a known fixture failure and is reported separately rather than as a fast result.
 - The window includes the deterministic RNG callback and libgcc helpers when they execute, so it is not a pure API arithmetic cost.
-
