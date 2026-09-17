@@ -481,6 +481,108 @@ std::vector<uECC_word_t> NativePoint(const ECP::Point &point, uECC_Curve curve) 
     return result;
 }
 
+// ---------------------------------------------------------------------------
+// OPT05 projective-X verification boundaries.
+//
+// uECC_verify compares the Jacobian X of the recovered point against r * Z^2
+// mod p instead of exporting the affine x and subtracting n. With
+// 0 <= affine x < p < 2n an r can only match as r or as r + n, so the two
+// reachable candidate positions, the range guard on r + n and the carry guard of
+// r + n are the boundary behaviour pinned below.
+//
+// Every reference value comes from Crypto++: candidate x-coordinates are decoded
+// from compressed 0x02 || x encodings with ECP::DecodePoint (never with
+// uECC_decompress), and every expected verdict is decided by CryptoPPVerify
+// before uECC_verify is consulted. The bounded t/j scans only locate a quadratic
+// residue; they never select the verdict, and a missing residue is an assertion
+// failure rather than a silent skip.
+// ---------------------------------------------------------------------------
+
+// Decode 0x02 || x with Crypto++ and require a valid, non-identity point whose
+// x-coordinate is exactly the requested value.
+bool DecodeCompressedX(const ECP &ec, const Integer &x, ECP::Point &point) {
+    const size_t field_bytes = ec.GetField().MaxElementByteLength();
+    std::vector<uint8_t> encoded(1 + field_bytes, 0);
+    encoded[0] = 0x02;  // even y
+    x.Encode(encoded.data() + 1, field_bytes);
+    if (!ec.DecodePoint(point, encoded.data(), encoded.size())) {
+        return false;
+    }
+    return !point.identity && ec.VerifyPoint(point) && point.x == x;
+}
+
+struct BoundaryCandidate {
+    int scan_index = 0;  // the t or j that produced x
+    Integer x;           // affine x-coordinate of R
+    Integer r;           // signature r under test
+    ECP::Point point;    // R
+};
+
+// Return the first index in 1..limit whose (x, r) satisfies the caller-provided
+// precondition, whose x lies in [1, p) and whose x is a decodable quadratic
+// residue. The scan only locates a valid x; the expected verdict is decided
+// independently at the call site.
+template <typename Build>
+bool ScanBoundaryCandidate(const ECP &ec, int limit, Build build,
+                           BoundaryCandidate &out) {
+    const Integer p = ec.GetField().GetModulus();
+    for (int index = 1; index <= limit; ++index) {
+        Integer x, r;
+        if (!build(index, x, r) || x <= Integer::Zero() || x >= p) {
+            continue;
+        }
+        ECP::Point point;
+        if (!DecodeCompressedX(ec, x, point)) {
+            continue;
+        }
+        out.scan_index = index;
+        out.x = x;
+        out.r = r;
+        out.point = point;
+        return true;
+    }
+    return false;
+}
+
+// Inputs for s = 1 and e = 0 with public key Q = [r^-1 mod n] R. Verification
+// then recovers u1*G + u2*Q = 0*G + r*Q = R, so the only remaining decision is
+// whether the affine x of R equals r or r + n. R and Q are Crypto++ points.
+struct VerifyInputs {
+    std::vector<uint8_t> public_key;
+    std::vector<uint8_t> signature;
+    std::vector<uint8_t> hash;
+    ECP::Point public_point;
+    ReferenceSignature reference;
+};
+
+bool MakeVerifyInputs(const DL_GroupParameters_EC<ECP> &params,
+                      const ECP::Point &point, const Integer &r, uECC_Curve curve,
+                      VerifyInputs &out) {
+    const Integer n = params.GetSubgroupOrder();
+    if (point.identity || r <= Integer::Zero() || r >= n) {
+        return false;
+    }
+    const ECP::Point public_point =
+        params.GetCurve().Multiply(r.InverseMod(n), point);
+    if (public_point.identity) {
+        return false;
+    }
+    const size_t field_bytes = uECC_curve_num_bytes(curve);
+    out.public_point = public_point;
+    out.public_key = ApiPublicKeyBytes(public_point, field_bytes);
+    out.reference = {r, Integer::One()};
+    out.signature = RawSignature(out.reference, field_bytes);
+    out.hash = EncodeBits2IntInput(Integer::Zero(), uECC_curve_num_n_bits(curve),
+                                   uECC_curve_num_n_bytes(curve));
+    return true;
+}
+
+// Width in bits of the word buffer in which uECC_verify forms r + n.
+unsigned FieldStorageBits(uECC_Curve curve) {
+    return uECC_curve_num_words(curve) *
+           static_cast<unsigned>(sizeof(uECC_word_t)) * 8;
+}
+
 }  // namespace
 
 TEST(EdgeCases, Secp256r1GeneratorAndNegativeGeneratorVerifyK7E1) {
@@ -1596,4 +1698,296 @@ TEST(EdgeCases, FailingRngPropagatesAndScopedOverrideRestoresPreviousRng) {
 #else
     GTEST_SKIP() << "secp256r1 is disabled";
 #endif
+}
+
+// Case A: an affine x = n + t with n <= x < p is a legal ECDSA result that the
+// candidate r = t cannot match; it is reachable only through the r + n
+// candidate. The plain x = t with r = t exercises the first candidate. Both must
+// be accepted, and both verdicts come from Crypto++ before uECC_verify runs.
+TEST(EdgeCases, VerifyAcceptsHighAndLowProjectiveXCandidates) {
+    ScopedRng no_rng(nullptr);
+    unsigned curves_with_p_gt_n = 0;
+    unsigned checked = 0;
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const ECP &ec = params.GetCurve();
+        const Integer p = ec.GetField().GetModulus();
+        const Integer n = params.GetSubgroupOrder();
+        if (!(p > n)) {
+            continue;  // secp160r1 has n > p; covered by the r >= p test
+        }
+        ++curves_with_p_gt_n;
+        ASSERT_TRUE(p < 2 * n) << "the r / r + n candidate split requires p < 2n";
+
+        // High candidate: x = n + t < p with r = t.
+        BoundaryCandidate high;
+        ASSERT_TRUE(ScanBoundaryCandidate(ec, 512, [&](int t, Integer &x, Integer &r) {
+            x = n + Integer(t);
+            r = Integer(t);
+            return x < p;
+        }, high)) << "no decodable x = n + t within the scan limit";
+        SCOPED_TRACE("high candidate t=" + std::to_string(high.scan_index));
+        ASSERT_EQ(high.x % n, high.r);
+        ASSERT_LT(high.r + n, p) << "the r + n candidate must stay below p";
+        VerifyInputs high_inputs;
+        ASSERT_TRUE(MakeVerifyInputs(params, high.point, high.r, curve_case.curve,
+                                     high_inputs));
+        ASSERT_TRUE(CryptoPPVerify(params, high_inputs.public_point, Integer::Zero(),
+                                   high_inputs.reference))
+            << "Crypto++ must accept x = n + t with r = t";
+        EXPECT_EQ(uECC_verify(high_inputs.public_key.data(), high_inputs.hash.data(),
+                              high_inputs.hash.size(), high_inputs.signature.data(),
+                              curve_case.curve),
+                  1)
+            << "x = n + t is reachable only through the r + n candidate";
+        ++checked;
+
+        // Low candidate: x = t with r = t, matched by the first candidate.
+        BoundaryCandidate low;
+        ASSERT_TRUE(ScanBoundaryCandidate(ec, 512, [&](int t, Integer &x, Integer &r) {
+            x = Integer(t);
+            r = Integer(t);
+            return true;
+        }, low)) << "no decodable x = t within the scan limit";
+        SCOPED_TRACE("low candidate t=" + std::to_string(low.scan_index));
+        ASSERT_EQ(low.x % n, low.r);
+        ASSERT_LT(low.r + n, p) << "a small t also keeps the r + n candidate below p";
+        VerifyInputs low_inputs;
+        ASSERT_TRUE(MakeVerifyInputs(params, low.point, low.r, curve_case.curve,
+                                     low_inputs));
+        ASSERT_TRUE(CryptoPPVerify(params, low_inputs.public_point, Integer::Zero(),
+                                   low_inputs.reference))
+            << "Crypto++ must accept x = t with r = t";
+        EXPECT_EQ(uECC_verify(low_inputs.public_key.data(), low_inputs.hash.data(),
+                              low_inputs.hash.size(), low_inputs.signature.data(),
+                              curve_case.curve),
+                  1);
+        ++checked;
+    }
+    if (curves_with_p_gt_n == 0) {
+        GTEST_SKIP() << "no enabled curve has p > n; the r + n candidate cannot occur";
+    }
+    EXPECT_EQ(checked, 2u * curves_with_p_gt_n)
+        << "both candidate positions must be exercised for every p > n curve";
+}
+
+// Case B: the second candidate is out of range. With x = t and r = p - n + t the
+// sum r + n = p + t is representable in the field storage but is not below p, so
+// forming r + n without the r + n < p guard would reduce it mod p to t and
+// wrongly accept.
+//
+// Case C: the second candidate carries out of the storage buffer. With r = n - j
+// the sum r + n = 2n - j exceeds 2^storage_bits, and its truncated value
+// (2n - j) mod 2^storage_bits is a decodable x below p, so only the explicit
+// carry guard prevents an erroneous acceptance. When the word storage is wider
+// than the field (secp224r1 with 8-byte words: 256 vs 224 bits) the carry cannot
+// occur; that configuration is reported as out of scope, not as a covered gap.
+TEST(EdgeCases, VerifyRejectsOutOfRangeAndCarriedSecondCandidate) {
+    ScopedRng no_rng(nullptr);
+    unsigned curves_with_p_gt_n = 0;
+    unsigned range_scenarios = 0;
+    unsigned carry_scenarios = 0;
+    unsigned carry_out_of_scope = 0;
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const ECP &ec = params.GetCurve();
+        const Integer p = ec.GetField().GetModulus();
+        const Integer n = params.GetSubgroupOrder();
+        if (!(p > n)) {
+            continue;
+        }
+        ++curves_with_p_gt_n;
+        ASSERT_TRUE(p < 2 * n) << "the r / r + n candidate split requires p < 2n";
+
+        // Case B: x = t, r = p - n + t < n, r + n = p + t >= p.
+        BoundaryCandidate range_candidate;
+        ASSERT_TRUE(ScanBoundaryCandidate(ec, 512, [&](int t, Integer &x, Integer &r) {
+            x = Integer(t);
+            r = p - n + Integer(t);
+            return r < n;  // r must stay order-valid, r + n must reach p
+        }, range_candidate)) << "no out-of-range r + n candidate within the scan limit";
+        SCOPED_TRACE("case B range t=" + std::to_string(range_candidate.scan_index));
+        ASSERT_EQ(range_candidate.r + n, p + range_candidate.x)
+            << "the candidate sum is exactly r + n = p + affine x";
+        ASSERT_GE(range_candidate.r + n, p) << "r + n must be out of range";
+        ASSERT_NE(range_candidate.x % n, range_candidate.r);
+        VerifyInputs range_inputs;
+        ASSERT_TRUE(MakeVerifyInputs(params, range_candidate.point, range_candidate.r,
+                                     curve_case.curve, range_inputs));
+        ASSERT_FALSE(CryptoPPVerify(params, range_inputs.public_point, Integer::Zero(),
+                                    range_inputs.reference))
+            << "Crypto++ must reject an out-of-range r + n";
+        EXPECT_EQ(uECC_verify(range_inputs.public_key.data(), range_inputs.hash.data(),
+                              range_inputs.hash.size(), range_inputs.signature.data(),
+                              curve_case.curve),
+                  0)
+            << "r + n >= p must be rejected before the mod p comparison";
+        ++range_scenarios;
+
+        // Case C: r = n - j, x = (2n - j) mod 2^storage_bits, with a carry.
+        const unsigned storage_bits = FieldStorageBits(curve_case.curve);
+        const unsigned field_bits = uECC_curve_num_bits(curve_case.curve);
+        if (storage_bits != field_bits) {
+            SCOPED_TRACE("case C out of scope: storage=" + std::to_string(storage_bits) +
+                         " field=" + std::to_string(field_bits));
+            ASSERT_GT(storage_bits, field_bits);
+            ASSERT_TRUE(2 * n < (Integer(1) << storage_bits))
+                << "r + n cannot carry while 2n stays below 2^storage_bits";
+            ++carry_out_of_scope;
+            continue;
+        }
+        const Integer storage_modulus = Integer(1) << storage_bits;
+        BoundaryCandidate carry_candidate;
+        ASSERT_TRUE(ScanBoundaryCandidate(ec, 512, [&](int j, Integer &x, Integer &r) {
+            const Integer sum = 2 * n - Integer(j);
+            if (sum < storage_modulus) {
+                return false;  // no carry: r + n still fits the storage
+            }
+            x = sum % storage_modulus;
+            r = n - Integer(j);
+            return true;
+        }, carry_candidate)) << "no carried r + n candidate within the scan limit";
+        SCOPED_TRACE("case C carry j=" + std::to_string(carry_candidate.scan_index));
+        ASSERT_LT(carry_candidate.x, p);
+        ASSERT_LT(carry_candidate.x, n);
+        ASSERT_NE(carry_candidate.x, carry_candidate.r);
+        VerifyInputs carry_inputs;
+        ASSERT_TRUE(MakeVerifyInputs(params, carry_candidate.point, carry_candidate.r,
+                                     curve_case.curve, carry_inputs));
+        ASSERT_FALSE(CryptoPPVerify(params, carry_inputs.public_point, Integer::Zero(),
+                                    carry_inputs.reference))
+            << "Crypto++ must reject the carried r + n";
+        EXPECT_EQ(uECC_verify(carry_inputs.public_key.data(), carry_inputs.hash.data(),
+                              carry_inputs.hash.size(), carry_inputs.signature.data(),
+                              curve_case.curve),
+                  0)
+            << "a carried r + n must not be accepted through its truncated value";
+        ++carry_scenarios;
+    }
+    if (curves_with_p_gt_n == 0) {
+        GTEST_SKIP() << "no enabled curve has p > n";
+    }
+    EXPECT_EQ(range_scenarios, curves_with_p_gt_n)
+        << "every p > n curve must exercise the out-of-range r + n case";
+    EXPECT_EQ(carry_scenarios + carry_out_of_scope, curves_with_p_gt_n)
+        << "every p > n curve must be carry-tested or explicitly out of scope";
+}
+
+// Case D and the truncation guard. Only secp160r1 has n > p, so a valid
+// signature may carry r in [p, n). Such an r fits the field byte width but is
+// not a field element; comparing it mod p would match the affine x = r - p and
+// wrongly accept. The Crypto++ oracle rejects it, and the r < p guard must reject
+// it before any comparison.
+//
+// Case E: on secp160r1 the order needs 161 bits, one more than the 160-bit field
+// storage whenever a word is 1 or 4 bytes, so the r + n candidate would have to
+// read curve->n truncated to nw words. The truncated order is
+// nlow = n mod 2^storage_bits, and the guard `nnw > nw` is what stops that
+// candidate. Setting r = t with the decodable affine x = nlow + t below p makes
+// the truncated sum r + nlow exactly equal x, so dropping the guard turns this
+// rejection into a false acceptance. With 8-byte words the order fits the field
+// storage, no truncation exists, and the case is structurally out of scope.
+TEST(EdgeCases, VerifyRejectsSecondCandidateWhenOrderExceedsFieldStorage) {
+    ScopedRng no_rng(nullptr);
+    unsigned curves_with_n_gt_p = 0;
+    unsigned r_above_prime_scenarios = 0;
+    unsigned truncation_scenarios = 0;
+    unsigned truncation_out_of_scope = 0;
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const ECP &ec = params.GetCurve();
+        const Integer p = ec.GetField().GetModulus();
+        const Integer n = params.GetSubgroupOrder();
+        if (!(n > p)) {
+            continue;
+        }
+        ++curves_with_n_gt_p;
+        const Integer field_modulus =
+            Integer(1) << uECC_curve_num_bits(curve_case.curve);
+        BoundaryCandidate candidate;
+        ASSERT_TRUE(ScanBoundaryCandidate(ec, 512, [&](int t, Integer &x, Integer &r) {
+            x = Integer(t);
+            const Integer candidate_r = p + Integer(t);
+            if (candidate_r >= n || candidate_r >= field_modulus) {
+                return false;  // r must stay order-valid and byte-representable
+            }
+            r = candidate_r;
+            return true;
+        }, candidate)) << "no representable r >= p within the scan limit";
+        SCOPED_TRACE("case D r >= p with t=" + std::to_string(candidate.scan_index));
+        ASSERT_EQ(candidate.x, Integer(candidate.scan_index));
+        ASSERT_GE(candidate.r, p);
+        ASSERT_LT(candidate.r, n);
+        ASSERT_LT(candidate.r, field_modulus);
+        ASSERT_NE(candidate.x % n, candidate.r);
+        VerifyInputs inputs;
+        ASSERT_TRUE(MakeVerifyInputs(params, candidate.point, candidate.r,
+                                     curve_case.curve, inputs));
+        ASSERT_FALSE(CryptoPPVerify(params, inputs.public_point, Integer::Zero(),
+                                    inputs.reference))
+            << "an r >= p cannot match an affine x below p";
+        EXPECT_EQ(uECC_verify(inputs.public_key.data(), inputs.hash.data(),
+                              inputs.hash.size(), inputs.signature.data(),
+                              curve_case.curve),
+                  0)
+            << "r >= p must be rejected before the mod p comparison";
+        ++r_above_prime_scenarios;
+
+        // Case E: r = t with the affine x = nlow + t, where nlow is the order
+        // truncated to the field storage width.
+        const unsigned storage_bits = FieldStorageBits(curve_case.curve);
+        if (uECC_curve_num_n_words(curve_case.curve) <=
+            uECC_curve_num_words(curve_case.curve)) {
+            SCOPED_TRACE("case E out of scope: the order fits the field storage");
+            ASSERT_TRUE(n < (Integer(1) << storage_bits));
+            ++truncation_out_of_scope;
+            continue;
+        }
+        const Integer truncated_order = n % (Integer(1) << storage_bits);
+        ASSERT_GT(truncated_order, Integer::Zero())
+            << "a truncated order of zero would not model a lost high bit";
+        ASSERT_LT(truncated_order, n);
+        BoundaryCandidate truncation_candidate;
+        ASSERT_TRUE(ScanBoundaryCandidate(ec, 512, [&](int t, Integer &x, Integer &r) {
+            x = truncated_order + Integer(t);
+            r = Integer(t);
+            return true;
+        }, truncation_candidate))
+            << "no decodable x = nlow + t within the scan limit";
+        SCOPED_TRACE("case E truncated order t=" +
+                     std::to_string(truncation_candidate.scan_index));
+        ASSERT_LT(truncation_candidate.x, p);
+        ASSERT_GT(truncation_candidate.r + n, p)
+            << "the untruncated r + n candidate is out of range";
+        ASSERT_NE(truncation_candidate.x % n, truncation_candidate.r);
+        ASSERT_EQ(truncation_candidate.r + truncated_order, truncation_candidate.x)
+            << "a truncated order would make the second candidate match exactly";
+        VerifyInputs truncation_inputs;
+        ASSERT_TRUE(MakeVerifyInputs(params, truncation_candidate.point,
+                                     truncation_candidate.r, curve_case.curve,
+                                     truncation_inputs));
+        ASSERT_FALSE(CryptoPPVerify(params, truncation_inputs.public_point,
+                                    Integer::Zero(), truncation_inputs.reference))
+            << "Crypto++ must reject the truncated-order second candidate";
+        EXPECT_EQ(uECC_verify(truncation_inputs.public_key.data(),
+                              truncation_inputs.hash.data(),
+                              truncation_inputs.hash.size(),
+                              truncation_inputs.signature.data(), curve_case.curve),
+                  0)
+            << "the order must not be read truncated from the field storage";
+        ++truncation_scenarios;
+    }
+    if (curves_with_n_gt_p == 0) {
+        GTEST_SKIP() << "no enabled curve has n > p";
+    }
+    EXPECT_EQ(r_above_prime_scenarios, curves_with_n_gt_p)
+        << "every n > p curve must exercise r >= p";
+    EXPECT_EQ(truncation_scenarios + truncation_out_of_scope, curves_with_n_gt_p)
+        << "every n > p curve must be truncation-tested or explicitly out of scope";
 }

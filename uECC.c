@@ -829,11 +829,12 @@ typedef enum {
    it only on equality. Bounded mode requires the invariant proved below.
    out must not alias p. qj represents affine q, possibly with a randomized Z;
    public mode never reads qj, so it may be NULL there.
-   Keep this scratch-heavy helper out of the scalar loop. In measured GCC -O3
-   builds, inlining grows the caller's live stack and cloning duplicates its body.
+   Keep this scratch-heavy helper out of the scalar loop: measured GCC -O3
+   inlining grows the live stack. Permit bounded-domain specialization without
+   the VLI API; with full VLI support, cloning also grows the measured verify stack.
    These are optimization hints only; unsupported compilers keep the same math. */
 #if defined(__has_attribute)
-    #if __has_attribute(noclone)
+    #if __has_attribute(noclone) && uECC_ENABLE_VLI_API
         __attribute__((noinline, noclone))
     #elif __has_attribute(noinline)
         __attribute__((noinline))
@@ -1461,6 +1462,66 @@ int uECC_sign_deterministic(const uint8_t *private_key,
     return 0;
 }
 
+/* Final verification predicate for the joint multiplication in uECC_verify:
+   does affine x modulo the curve order equal the already validated 0 < r < n?
+   r was decoded from curve->num_bytes bytes and thus fits in num_words words.
+   Keep this scratch-heavy helper out of uECC_verify so the temporary products
+   inside the modular multiplications live in this frame instead of adding
+   permanently to the verifier's live stack; the caller's peak mixed-addition
+   frame is not live here. scratch must provide at least 2*num_words words and
+   must not alias p or r: the first num_words words receive Z^2 and the next
+   num_words the compared product. r is updated in place with r + n while
+   probing the second candidate. */
+#if defined(__has_attribute)
+    #if __has_attribute(noclone)
+        __attribute__((noinline, noclone))
+    #elif __has_attribute(noinline)
+        __attribute__((noinline))
+    #endif
+#elif defined(__GNUC__)
+    __attribute__((noinline))
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+static int jacobian_x_matches_r(const JacobianPoint *p, uECC_word_t *r,
+                                uECC_word_t *scratch, uECC_Curve curve) {
+    wordcount_t nw = curve->num_words, nnw = BITS_TO_WORDS(curve->num_n_bits);
+    uECC_word_t *z_squared = scratch;
+    uECC_word_t *product = scratch + nw;
+
+    if (uECC_vli_isZero(p->z, nw)) {
+        return 0;
+    }
+    /* Compare the projective X against r * Z^2 mod p instead of exporting the
+       affine x and reducing it mod n, which saves a modular inversion. As
+       Z != 0 above, Z^2 is invertible mod p, so X == r * Z^2 (mod p) holds
+       exactly when the affine x = X / Z^2 equals r. The affine x is always
+       in [0, p), so an r outside that range cannot match; r fills nw words
+       here, since it was loaded from curve->num_bytes bytes. */
+    if (uECC_vli_cmp_unsafe(r, curve->p, nw) >= 0) {
+        return 0;
+    }
+    uECC_vli_modSquare_fast(z_squared, p->z, curve);    /* Z^2 mod p */
+    uECC_vli_modMult_fast(product, r, z_squared, curve); /* r * Z^2 mod p */
+    if (uECC_vli_equal(product, p->x, nw)) {
+        return 1;
+    }
+    /* Every supported curve has p < 2n, so only r + n could remain. It is
+       reachable only when n < p and r + n < p. secp160r1 has n > p; its
+       161-bit order also needs an extra word with 1- or 4-byte words.
+       Check the width first so n is never compared or added truncated. */
+    if (nnw > nw || uECC_vli_cmp_unsafe(curve->n, curve->p, nw) >= 0) {
+        return 0;
+    }
+    /* Reject both storage overflow and a candidate outside the field. */
+    if (uECC_vli_add(r, r, curve->n, nw) ||
+            uECC_vli_cmp_unsafe(r, curve->p, nw) >= 0) {
+        return 0;
+    }
+    uECC_vli_modMult_fast(product, r, z_squared, curve); /* (r + n) * Z^2 mod p */
+    return (int)uECC_vli_equal(product, p->x, nw);
+}
+
 int uECC_verify(const uint8_t *public_key, const uint8_t *message_hash,
                 unsigned hash_size, const uint8_t *signature, uECC_Curve curve) {
     uECC_word_t u1[uECC_MAX_WORDS], u2[uECC_MAX_WORDS], inverse[uECC_MAX_WORDS];
@@ -1510,17 +1571,7 @@ int uECC_verify(const uint8_t *public_key, const uint8_t *message_hash,
             jacobian_copy(&acc, &added, curve);
         }
     }
-    if (uECC_vli_isZero(acc.z, nw)) {
-        return 0;
-    }
-    jacobian_to_affine(result, &acc, curve);
-    if (nnw > nw) {
-        result[nw] = 0;
-    }
-    if (uECC_vli_cmp_unsafe(result, curve->n, nnw) >= 0) {
-        uECC_vli_sub(result, result, curve->n, nnw);
-    }
-    return uECC_vli_equal(result, r, nnw);
+    return jacobian_x_matches_r(&acc, r, result, curve);
 }
 
 #if uECC_ENABLE_VLI_API

@@ -106,7 +106,18 @@ limitations and results.
 
 ### Performance impact
 
-> **Latest optimization (OPT04).** Relative to the feature-complete `05aaf97`
+> **Latest optimization (OPT05).** Against `bb4b3d8`, verification's QEMU virtual
+> SysTick ticks decrease by **0.770%–3.700%** across 54 pairings. In the full
+> 270-pair matrix, written-stack high-water decreases in **109** cases and stays
+> unchanged in **161**; none grows, and static RAM is unchanged. The stack-first
+> trade-off costs up to **1940 B / 6.190%** of object text; complete ELF ROM grows
+> by up to **1944 B**, with a maximum relative increase of **4.953%**. Other
+> operations mostly tie or improve slightly; four non-verification pairings
+> increase by exactly one tick. See [the complete OPT05 report](docs/performance-opt05.md)
+> for the guards, rejected candidates, full data and measurement limitations.
+> These are fixed-vector emulator observations, not silicon cycles or worst-case bounds.
+
+> **Previous optimization (OPT04).** Relative to the feature-complete `05aaf97`
 > baseline, 270 paired QEMU measurements reduce verification's virtual SysTick
 > ticks by **13.296%–17.292%** and the other four measured operations' ticks by
 > **0.916%–4.191%**. Written-stack high-water never increases (262 pairings
@@ -385,8 +396,12 @@ among `G`, `Q` and the precomputed `G+Q`. Those scalars and that index are publi
 verification data, so selecting among these operands needs neither a secret-indexed
 lookup nor masked selection. The complete public mixed addition still handles `Q=G`, `Q=-G`,
 equal points and every intermediate infinity: neither an incomplete co-Z ladder nor
-an incomplete `G+Q` precomputation is restored. Random initial Jacobian coordinates
-and signing inverse blinding are retained when an RNG is configured. ECDH and verification
+an incomplete `G+Q` precomputation is restored. Final verification compares the
+projective X with `r*Z^2` and, when reachable, `(r+n)*Z^2` modulo p, avoiding the
+last affine conversion. Infinity, field-range, order-width and addition-overflow
+checks preserve the affine `x mod n == r` condition, including secp160r1's
+161-bit order. Random initial Jacobian coordinates and signing inverse blinding
+are retained when an RNG is configured. ECDH and verification
 reject invalid public points.
 
 **This is not an overall constant-time guarantee.** Field arithmetic, curve
@@ -398,9 +413,10 @@ ASan or UBSan does not establish resistance to timing, cache, power or fault
 attacks. Use an independently audited implementation when those properties are
 required; leaking a signing nonce can compromise the long-term private key.
 The historical OPT03 comparisons above document its time and stack costs against
-upstream `541b3a7` and the earlier feature-complete revision. The OPT04 report
-instead compares against `05aaf97`; do not conflate those baselines. Re-measure
-time and stack on the actual MCU/toolchain before deployment.
+upstream `541b3a7` and the earlier feature-complete revision. OPT04 compares
+against `05aaf97`; OPT05 compares against `bb4b3d8`. Do not conflate those baselines
+or combine aggregate range endpoints. Re-measure time and stack on the actual
+MCU/toolchain before deployment.
 
 Deterministic signing now uses RFC 6979 `int2octets`, `bits2octets` and big-endian
 candidate decoding. **Its output changes from the former RFC-6979-like algorithm.**
