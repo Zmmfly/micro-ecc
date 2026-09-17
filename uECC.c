@@ -709,18 +709,12 @@ uECC_VLI_API void uECC_vli_modInv(uECC_word_t *result,
         } else if (cmpResult > 0) {
             uECC_vli_sub(a, a, b, num_words);
             uECC_vli_rshift1(a, num_words);
-            if (uECC_vli_cmp_unsafe(u, v, num_words) < 0) {
-                uECC_vli_add(u, u, mod, num_words);
-            }
-            uECC_vli_sub(u, u, v, num_words);
+            uECC_vli_modSub(u, u, v, mod, num_words);
             vli_modInv_update(u, mod, num_words);
         } else {
             uECC_vli_sub(b, b, a, num_words);
             uECC_vli_rshift1(b, num_words);
-            if (uECC_vli_cmp_unsafe(v, u, num_words) < 0) {
-                uECC_vli_add(v, v, mod, num_words);
-            }
-            uECC_vli_sub(v, v, u, num_words);
+            uECC_vli_modSub(v, v, u, mod, num_words);
             vli_modInv_update(v, mod, num_words);
         }
     }
@@ -794,8 +788,8 @@ static void jacobian_from_affine(JacobianPoint *out, const uECC_word_t *point,
     out->z[0] = 1;
     if (initial_Z) { /* Configuration, not a scalar-dependent choice. */
         uECC_vli_set(out->z, initial_Z, nw);
-    }
-    apply_z(out->x, out->y, out->z, curve);
+        apply_z(out->x, out->y, out->z, curve);
+    } /* Otherwise Z=1: valid affine coordinates need no scaling. */
     for (i = 0; i < nw; ++i) {
         out->z[i] &= mask;
     }
@@ -806,18 +800,19 @@ static void jacobian_from_affine(JacobianPoint *out, const uECC_word_t *point,
    out may equal p: infinity is cached before the independent coordinate selects,
    and the curve doubling itself operates in place. */
 static void jacobian_double(JacobianPoint *out, const JacobianPoint *p, uECC_Curve curve) {
-    uECC_word_t one[uECC_MAX_WORDS] = {1};
     uECC_word_t infinity = uECC_vli_isZero(p->z, curve->num_words);
     uECC_word_t mask;
     wordcount_t i, nw = curve->num_words;
     vli_select(out->x, p->x, curve->G, infinity, nw);
     vli_select(out->y, p->y, curve->G + nw, infinity, nw);
-    vli_select(out->z, p->z, one, infinity, nw);
+    /* infinity is 0/1, and it is 1 only when every input Z word is zero. */
+    uECC_vli_set(out->z, p->z, nw);
+    out->z[0] |= infinity;
     curve->double_jacobian(out->x, out->y, out->z, curve);
-    mask = (uECC_word_t)0 - !(infinity | uECC_vli_isZero(out->z, nw));
+    /* Only Z represents infinity internally; a finite input whose double is
+       infinity already has Z=0. Leave the unused X/Y coordinates alone. */
+    mask = (uECC_word_t)0 - !infinity;
     for (i = 0; i < nw; ++i) {
-        out->x[i] &= mask;
-        out->y[i] &= mask;
         out->z[i] &= mask;
     }
 }
@@ -832,15 +827,44 @@ typedef enum {
 /* Standard mixed addition with complete infinity/opposite-point handling. Full mode
    also computes the doubling candidate unconditionally; public mode computes
    it only on equality. Bounded mode requires the invariant proved below.
-   out must not alias p. qj represents affine q, possibly with a randomized Z. */
+   out must not alias p. qj represents affine q, possibly with a randomized Z;
+   public mode never reads qj, so it may be NULL there.
+   Keep this scratch-heavy helper out of the scalar loop. In measured GCC -O3
+   builds, inlining grows the caller's live stack and cloning duplicates its body.
+   These are optimization hints only; unsupported compilers keep the same math. */
+#if defined(__has_attribute)
+    #if __has_attribute(noclone)
+        __attribute__((noinline, noclone))
+    #elif __has_attribute(noinline)
+        __attribute__((noinline))
+    #endif
+#elif defined(__GNUC__)
+    __attribute__((noinline))
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
 static void jacobian_add_mixed(JacobianPoint *out, const JacobianPoint *p,
                                const uECC_word_t *q, const JacobianPoint *qj,
                                MixedPolicy policy, uECC_Curve curve) {
     JacobianPoint doubled;
     uECC_word_t h[uECC_MAX_WORDS], r[uECC_MAX_WORDS];
     uECC_word_t t3[uECC_MAX_WORDS], t4[uECC_MAX_WORDS], t5[uECC_MAX_WORDS];
-    uECC_word_t same_x, same_y;
     wordcount_t nw = curve->num_words;
+
+    /* Public mode: q is public, so the exceptional inputs may be taken by an
+       explicit branch instead of a masked select against qj. Both cases below
+       are complete: adding affine infinity yields p, and adding to p=infinity
+       yields the affine q. */
+    if (policy == mixed_public) {
+        if (EccPoint_isZero(q, curve)) {
+            jacobian_copy(out, p, curve);
+            return;
+        }
+        if (uECC_vli_isZero(p->z, nw)) {
+            jacobian_from_affine(out, q, 0, curve);
+            return;
+        }
+    }
 
     uECC_vli_modSquare_fast(h, p->z, curve);
     uECC_vli_modMult_fast(r, q, h, curve);             /* U2 */
@@ -848,8 +872,6 @@ static void jacobian_add_mixed(JacobianPoint *out, const JacobianPoint *p,
     uECC_vli_modMult_fast(t4, q + nw, t3, curve);      /* S2 */
     uECC_vli_modSub(h, r, p->x, curve->p, nw);         /* H */
     uECC_vli_modSub(r, t4, p->y, curve->p, nw);        /* R */
-    same_x = uECC_vli_isZero(h, nw);
-    same_y = uECC_vli_isZero(r, nw);
 
     uECC_vli_modSquare_fast(t3, r, curve);
     uECC_vli_modSquare_fast(t4, h, curve);
@@ -867,21 +889,36 @@ static void jacobian_add_mixed(JacobianPoint *out, const JacobianPoint *p,
     /* H=0 already gives Z3=0, the internal infinity representation; its X/Y
        need not be zero. All consumers test Z, and affine export masks X/Y.
        Equal points alone require replacing that infinity with doubling. */
-    if (policy == mixed_full || (policy == mixed_public && (same_x & same_y))) {
-        jacobian_double(&doubled, p, curve);
-        jacobian_select(out, out, &doubled, same_x & same_y, curve);
+    if (policy != mixed_bounded) {
+        /* H/R are unchanged by the formula. Bounded inputs cannot be equal;
+           keep the equality test and complete candidate for arbitrary VLI input. */
+        uECC_word_t same = uECC_vli_isZero(h, nw) & uECC_vli_isZero(r, nw);
+        if (policy == mixed_full) {
+            jacobian_double(&doubled, p, curve);
+            jacobian_select(out, out, &doubled, same, curve);
+        } else if (same) { /* Only public verification may branch on equality. */
+            jacobian_double(out, p, curve);
+        }
     }
-    jacobian_select(out, out, qj, uECC_vli_isZero(p->z, nw), curve);
-    jacobian_select(out, out, p, EccPoint_isZero(q, curve), curve);
+    if (policy != mixed_public) {
+        /* Secret-scalar modes keep the fixed point-operation schedule and
+           randomized qj. Bounded callers additionally guarantee q != infinity. */
+        jacobian_select(out, out, qj, uECC_vli_isZero(p->z, nw), curve);
+        if (policy == mixed_full) {
+            jacobian_select(out, out, p, EccPoint_isZero(q, curve), curve);
+        }
+    }
 }
 
 static void jacobian_to_affine(uECC_word_t *out, const JacobianPoint *p, uECC_Curve curve) {
-    uECC_word_t inverse[uECC_MAX_WORDS], one[uECC_MAX_WORDS] = {1};
+    uECC_word_t inverse[uECC_MAX_WORDS];
     uECC_word_t infinity = uECC_vli_isZero(p->z, curve->num_words);
     uECC_word_t mask = (uECC_word_t)0 - !infinity;
     wordcount_t i, nw = curve->num_words;
-    /* Do not take modInv's zero-input shortcut when the result is infinity. */
-    vli_select(inverse, p->z, one, infinity, nw);
+    /* Do not take modInv's zero-input shortcut when the result is infinity.
+       Its all-zero Z becomes one; every nonzero Z stays unchanged. */
+    uECC_vli_set(inverse, p->z, nw);
+    inverse[0] |= infinity;
     uECC_vli_modInv(inverse, inverse, curve->p, nw);
     uECC_vli_set(out, p->x, nw);
     uECC_vli_set(out + nw, p->y, nw);
@@ -908,6 +945,11 @@ static void EccPoint_mult(uECC_word_t *result, const uECC_word_t *point,
     bitcount_t i;
     jacobian_clear(&r, curve);
     jacobian_from_affine(&base, point, initial_Z, curve);
+    if (policy == mixed_full && !initial_Z) {
+        /* Retain the VLI path's historical initial coordinate reduction.
+           Its contract still requires a valid point or infinity. */
+        apply_z(base.x, base.y, base.z, curve);
+    }
     for (i = num_bits - 1; i >= 0; --i) {
         jacobian_double(&r, &r, curve);
         jacobian_add_mixed(&added, &r, point, &base, policy, curve);
@@ -1424,7 +1466,7 @@ int uECC_verify(const uint8_t *public_key, const uint8_t *message_hash,
     uECC_word_t u1[uECC_MAX_WORDS], u2[uECC_MAX_WORDS], inverse[uECC_MAX_WORDS];
     uECC_word_t r[uECC_MAX_WORDS] = {0}, s[uECC_MAX_WORDS] = {0};
     uECC_word_t pub[uECC_MAX_WORDS * 2], result[uECC_MAX_WORDS * 2] = {0};
-    JacobianPoint acc, added, generator, peer;
+    JacobianPoint acc, added;
     wordcount_t nw = curve->num_words, nnw = BITS_TO_WORDS(curve->num_n_bits);
     bitcount_t i;
 
@@ -1440,20 +1482,31 @@ int uECC_verify(const uint8_t *public_key, const uint8_t *message_hash,
     uECC_vli_modMult(u1, u1, inverse, curve->n, nnw);
     uECC_vli_modMult(u2, r, inverse, curve->n, nnw);
 
-    /* Both scalars and the public key are public during verification. Joint
-       multiplication with complete additions handles Q=G, Q=-G and intermediate
-       infinity without the incomplete G+Q precomputation of Shamir's trick. */
+    /* Shamir's trick over the public scalars. The scalars, the public key and
+       every precomputed sum are public, so the index below may branch and
+       select an affine point directly: no secret-dependent
+       point table is involved. The complete public mixed addition handles
+       Q=G, Q=-G and every intermediate infinity, including the G+Q sum. */
+    jacobian_from_affine(&acc, curve->G, 0, curve);
+    jacobian_add_mixed(&added, &acc, pub, 0, mixed_public, curve); /* G + Q */
+    /* Affine G+Q, used only as the index-3 table entry below and overwritten
+       by the final conversion once its last use has passed. */
+    jacobian_to_affine(result, &added, curve);
+
     jacobian_clear(&acc, curve);
-    jacobian_from_affine(&generator, curve->G, 0, curve);
-    jacobian_from_affine(&peer, pub, 0, curve);
     for (i = curve->num_n_bits - 1; i >= 0; --i) {
-        jacobian_double(&acc, &acc, curve);
-        if (uECC_vli_testBit(u1, i)) {
-            jacobian_add_mixed(&added, &acc, curve->G, &generator, mixed_public, curve);
-            jacobian_copy(&acc, &added, curve);
-        }
-        if (uECC_vli_testBit(u2, i)) {
-            jacobian_add_mixed(&added, &acc, pub, &peer, mixed_public, curve);
+        uECC_word_t index;
+        /* Public doubling: both curve doublings return immediately when the
+           internal infinity representation Z=0 is seen, so no dummy point is
+           needed and no secret-dependent exceptional case exists here. */
+        curve->double_jacobian(acc.x, acc.y, acc.z, curve);
+        index = (uECC_vli_testBit(u1, i) ? 1u : 0u) +
+                (uECC_vli_testBit(u2, i) ? 2u : 0u);
+        if (index != 0) {
+            const uECC_word_t *point = (index == 1u) ? curve->G
+                                    : (index == 2u) ? pub
+                                    : result;
+            jacobian_add_mixed(&added, &acc, point, 0, mixed_public, curve);
             jacobian_copy(&acc, &added, curve);
         }
     }

@@ -208,6 +208,14 @@ std::vector<uECC_word_t> NativeScalar(const Integer &value, uECC_Curve curve) {
     return result;
 }
 
+// Inverse of the full-width helper above: rebuild the integer from a native VLI.
+Integer DecodeNativeVli(const uECC_word_t *words, unsigned word_count) {
+    const unsigned byte_count = word_count * sizeof(uECC_word_t);
+    std::vector<uint8_t> canonical(byte_count);
+    uECC_vli_nativeToBytes(canonical.data(), static_cast<int>(byte_count), words);
+    return Decode(canonical);
+}
+
 std::vector<uint8_t> NativePointBytes(const uECC_word_t *point,
                                       uECC_Curve curve) {
     const unsigned word_count = uECC_curve_num_words(curve);
@@ -622,6 +630,30 @@ TEST(EdgeCases, VliPointMultiplicationBoundariesAndInPlaceAliasMatchCryptoPP) {
                 EXPECT_EQ(NativePointBytes(alias.data(), curve_case.curve), expected_bytes);
             }
         }
+#if uECC_WORD_SIZE == 8 && uECC_SUPPORTS_secp224r1
+        if (curve_case.curve == uECC_secp224r1()) {
+            // Keep this legacy normalization behavior when padded storage can
+            // hold G.x + p. This does not promise arbitrary invalid-point support.
+            const unsigned nw = uECC_curve_num_words(curve_case.curve);
+            const auto two = NativeScalar(Integer::Two(), curve_case.curve);
+            const auto expected = PublicKeyBytes(params.ExponentiateBase(Integer::Two()),
+                                                uECC_curve_num_bytes(curve_case.curve));
+            for (unsigned multiple : {1u, 2u}) {
+                const Integer lifted = params.GetSubgroupGenerator().x +
+                    multiple * params.GetCurve().FieldSize();
+                ASSERT_LT(lifted, Integer::Power2(nw * sizeof(uECC_word_t) * 8));
+                auto x = NativeScalar(lifted, curve_case.curve);
+                std::vector<uECC_word_t> point(uECC_curve_G(curve_case.curve),
+                                               uECC_curve_G(curve_case.curve) + point_words);
+                std::copy_n(x.begin(), nw, point.begin());
+                std::vector<uECC_word_t> result(point_words);
+                uECC_point_mult(result.data(), point.data(), two.data(), curve_case.curve);
+                EXPECT_EQ(NativePointBytes(result.data(), curve_case.curve), expected);
+                uECC_point_mult(point.data(), point.data(), two.data(), curve_case.curve);
+                EXPECT_EQ(NativePointBytes(point.data(), curve_case.curve), expected);
+            }
+        }
+#endif
     }
 }
 
@@ -904,6 +936,261 @@ TEST(EdgeCases, PublicMixedAdditionHandlesEqualityAndOppositePoints) {
         EXPECT_EQ(uECC_verify(negative.data(), recover_hash.data(), recover_hash.size(),
                               recover_raw.data(), curve_case.curve), 1);
     }
+}
+
+// Regression for the complete Shamir-style joint multiplication in uECC_verify:
+// the implementation precomputes the public points G, Q = dG and G + Q and picks
+// one entry per bit through the public index (u1_bit + 2*u2_bit). That table can
+// hold infinity (Q = -G, d = n-1) or the doubling 2G (Q = G, d = 1), and the
+// selection must stay complete for every combination. All inputs here are chosen
+// by construction and every expected point is computed with Crypto++ only; no
+// vector is produced by the library under test.
+TEST(EdgeCases, VerifyJointScalarsCoverPublicShamirTableForAllCurves) {
+    ScopedRng no_rng(nullptr);
+    const std::array<std::pair<unsigned, unsigned>, 7> joint_scalars = {{
+        {0x0000, 0x0001},  // pure Q: only index 2 is ever selected
+        {0x0001, 0x0001},  // index 3 at bit 0; G + Q = 2G for d = 1
+        {0x0003, 0x0002},  // index 3 at bit 1; G + Q = infinity for d = n-1
+        {0x0002, 0x0003},  // index 3 at bit 1; Q = -G leaves R = -G
+        {0x5555, 0xAAAA},  // disjoint bit sets, index 3 never selected
+        {0xFFFF, 0xFFFF},  // a == b, so d = n-1 gives R = infinity
+        {0xAAAA, 0x5555},  // disjoint bit sets, dense scalars
+    }};
+
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        const std::array<Integer, 4> private_keys = {
+            Integer::One(), n - 1, Integer::Two(), Integer(0x12345)};
+
+        unsigned verified = 0;
+        unsigned rejected_infinity = 0;
+        for (size_t di = 0; di < private_keys.size(); ++di) {
+            const Integer d = private_keys[di];
+            // Q = dG is the verification public key; it is always a valid point,
+            // including the opposite generator for d = n-1.
+            const ECP::Point public_point = params.ExponentiateBase(d);
+            ASSERT_FALSE(public_point.identity);
+            const std::vector<uint8_t> public_api =
+                ApiPublicKeyBytes(public_point, field_bytes);
+
+            for (const auto &entry : joint_scalars) {
+                const Integer a(entry.first);
+                const Integer b(entry.second);
+                SCOPED_TRACE("d index " + std::to_string(di) +
+                             ", a=" + std::to_string(entry.first) +
+                             ", b=" + std::to_string(entry.second));
+
+                // Verification recovers R = (a + b*d)G from u1 = e/s = a and
+                // u2 = r/s = b.
+                const Integer joint = (a + a_times_b_mod_c(b, d, n)) % n;
+                if (joint == Integer::Zero()) {
+                    // a + b*d == 0 (mod n): only reachable for Q = -G (d = n-1)
+                    // with a == b, where the joint result is the point at infinity
+                    // and no r exists. Assert the exact degeneracy and require
+                    // rejection instead of skipping the case silently.
+                    EXPECT_EQ(d, n - 1);
+                    EXPECT_EQ(a, b);
+                    const ReferenceSignature infinite_signature{b, Integer::One()};
+                    const std::vector<uint8_t> infinite_raw =
+                        RawSignature(infinite_signature, field_bytes);
+                    const std::vector<uint8_t> infinite_hash =
+                        EncodeBits2IntInput(a, order_bits, order_bytes);
+                    ASSERT_FALSE(
+                        CryptoPPVerify(params, public_point, a, infinite_signature));
+                    EXPECT_EQ(uECC_verify(public_api.data(), infinite_hash.data(),
+                                          infinite_hash.size(), infinite_raw.data(),
+                                          curve_case.curve),
+                              0)
+                        << "R = infinity must be rejected, never mapped to a point";
+                    ++rejected_infinity;
+                    continue;
+                }
+
+                const ECP::Point R = params.ExponentiateBase(joint);
+                ASSERT_FALSE(R.identity) << "a nonzero joint scalar cannot be infinity";
+                const Integer r = R.x % n;
+                ASSERT_NE(r, Integer::Zero());
+                ASSERT_LE(r.ByteCount(), field_bytes);
+                const Integer s = a_times_b_mod_c(r, b.InverseMod(n), n);
+                ASSERT_NE(s, Integer::Zero());
+                ASSERT_LE(s.ByteCount(), field_bytes)
+                    << "r/s must fit the compact signature (secp160r1 is 20 bytes)";
+                const Integer e = a_times_b_mod_c(a, s, n);
+                const ReferenceSignature signature{r, s};
+                const std::vector<uint8_t> raw = RawSignature(signature, field_bytes);
+                const std::vector<uint8_t> hash =
+                    EncodeBits2IntInput(e, order_bits, order_bytes);
+
+                // Independent reference: e/s = a and r/s = b, so Crypto++ must
+                // recover the same R before the library under test is consulted.
+                ASSERT_TRUE(CryptoPPVerify(params, public_point, e, signature));
+                EXPECT_EQ(uECC_verify(public_api.data(), hash.data(), hash.size(),
+                                      raw.data(), curve_case.curve),
+                          1);
+                ++verified;
+            }
+        }
+        // 4 private keys x 7 joint scalar pairs, minus the two a == b pairs whose
+        // joint scalar is a multiple of the order for d = n-1: every remaining
+        // case must have been executed, not skipped.
+        EXPECT_EQ(verified, 26u);
+        EXPECT_EQ(rejected_infinity, 2u);
+    }
+}
+
+// Explicit joint-infinity contract: Q = -G and a = b = 1 make R = aG + bQ the
+// point at infinity. The canonical signature r = s = 1 with e = 1 gives
+// u1 = u2 = 1 on the verification side. Infinity is not a valid ECDSA
+// verification result, so both the Crypto++ reference and uECC_verify must
+// reject it (the assertion does not prescribe the internal rejection path).
+TEST(EdgeCases, VerifyRejectsJointInfinityForNegativeGeneratorPublicKey) {
+    ScopedRng no_rng(nullptr);
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const ECP &ec = params.GetCurve();
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        const ECP::Point generator = params.GetSubgroupGenerator();
+        const ECP::Point negative_point = ec.Inverse(generator);
+        ASSERT_FALSE(negative_point.identity);
+        ASSERT_TRUE(ec.Equal(params.ExponentiateBase(n - 1), negative_point));
+
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const std::vector<uint8_t> public_api =
+            ApiPublicKeyBytes(negative_point, field_bytes);
+        const ReferenceSignature signature{Integer::One(), Integer::One()};
+        const std::vector<uint8_t> raw = RawSignature(signature, field_bytes);
+        const std::vector<uint8_t> hash =
+            EncodeBits2IntInput(Integer::One(), order_bits, order_bytes);
+
+        ASSERT_FALSE(CryptoPPVerify(params, negative_point, Integer::One(), signature));
+        EXPECT_EQ(uECC_verify(public_api.data(), hash.data(), hash.size(), raw.data(),
+                              curve_case.curve),
+                  0)
+            << "u1 = u2 = 1 with Q = -G must not be accepted";
+
+        // Control on the same public key: a != b cannot reach infinity, so the
+        // signature must be accepted. a = 1, b = 2 keeps R = (1 - 2)G = -G.
+        const Integer a(1);
+        const Integer b(2);
+        const ECP::Point control_point = ec.Inverse(generator);
+        const Integer control_r = control_point.x % n;
+        ASSERT_NE(control_r, Integer::Zero());
+        ASSERT_LE(control_r.ByteCount(), field_bytes);
+        const Integer control_s = a_times_b_mod_c(control_r, b.InverseMod(n), n);
+        ASSERT_NE(control_s, Integer::Zero());
+        ASSERT_LE(control_s.ByteCount(), field_bytes);
+        const Integer control_e = a_times_b_mod_c(a, control_s, n);
+        const ReferenceSignature control_signature{control_r, control_s};
+        const std::vector<uint8_t> control_raw =
+            RawSignature(control_signature, field_bytes);
+        const std::vector<uint8_t> control_hash =
+            EncodeBits2IntInput(control_e, order_bits, order_bytes);
+        ASSERT_TRUE(CryptoPPVerify(params, negative_point, control_e, control_signature));
+        EXPECT_EQ(uECC_verify(public_api.data(), control_hash.data(),
+                              control_hash.size(), control_raw.data(),
+                              curve_case.curve),
+                  1)
+            << "only the infinity result may be rejected for Q = -G";
+    }
+}
+
+// Persistent independent reference coverage for uECC_vli_modInv: every result is
+// compared against Crypto++ Integer::InverseMod for the real field modulus p and
+// the real group order n of every enabled curve. The cases pin the externally
+// observable inverse, so the internal cmp/add/sub sequence may be rewritten (for
+// example in terms of uECC_vli_modSub) without losing regression coverage.
+TEST(EdgeCases, VliModInverseMatchesReference) {
+    unsigned checked = 0;
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer p = params.GetCurve().FieldSize();
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned words = uECC_curve_num_n_words(curve_case.curve);
+        const unsigned byte_count = words * sizeof(uECC_word_t);
+        // The full-width helper emits uECC_curve_num_n_words words. That width also
+        // represents the field modulus (secp160r1 has 161 order bits but only a
+        // 160-bit field), so p and n can share one num_words; the ByteCount guards
+        // below reject any modulus the width could not hold.
+        ASSERT_LE(p.ByteCount(), byte_count);
+        ASSERT_LE(n.ByteCount(), byte_count);
+
+        const std::array<std::pair<const char *, Integer>, 2> moduli = {{
+            {"p", p}, {"n", n}}};
+
+        for (const auto &modulus : moduli) {
+            const char *modulus_name = modulus.first;
+            const Integer &mod = modulus.second;
+            SCOPED_TRACE(modulus_name);
+            // InverseMod is only defined for a nonzero coprime input; both moduli
+            // of every curve are prime, so 0 < input < mod is always invertible.
+            ASSERT_TRUE(CryptoPP::IsPrime(mod));
+
+            std::vector<Integer> inputs = {Integer::Zero(), Integer::One(),
+                                           Integer::Two(), mod - 2, mod - 1};
+            for (unsigned i = 0; i < 6; ++i) {
+                const std::string tag = std::string(curve_case.name) + "/" +
+                                        modulus_name + "/" + std::to_string(i);
+                std::vector<uint8_t> digest(SHA256::DIGESTSIZE);
+                SHA256 sha;
+                sha.CalculateDigest(digest.data(),
+                                    reinterpret_cast<const uint8_t *>(tag.data()),
+                                    tag.size());
+                const Integer derived = Decode(digest) % mod;
+                ASSERT_NE(derived, Integer::Zero())
+                    << "SHA256-derived input must stay inside the multiplicative group";
+                inputs.push_back(derived);
+            }
+
+            const std::vector<uECC_word_t> mod_words =
+                NativeScalar(mod, curve_case.curve);
+            for (size_t index = 0; index < inputs.size(); ++index) {
+                const Integer input = inputs[index];
+                SCOPED_TRACE("input #" + std::to_string(index));
+                ASSERT_LT(input, mod);
+                const Integer expected = input == Integer::Zero()
+                    ? Integer::Zero()
+                    : input.InverseMod(mod);
+                const std::vector<uECC_word_t> input_words =
+                    NativeScalar(input, curve_case.curve);
+
+                // Non-aliased call: distinct result buffer; truncate the poison
+                // explicitly for one-byte words without changing its value.
+                std::vector<uECC_word_t> result(
+                    words, static_cast<uECC_word_t>(0xA5A5A5A5u));
+                uECC_vli_modInv(result.data(), input_words.data(), mod_words.data(),
+                                static_cast<wordcount_t>(words));
+                EXPECT_EQ(DecodeNativeVli(result.data(), words), expected);
+                if (input == Integer::Zero()) {
+                    EXPECT_TRUE(std::all_of(result.begin(), result.end(),
+                                            [](uECC_word_t word) { return word == 0; }))
+                        << "modInv(0) must clear the whole result VLI";
+                }
+
+                // Aliased call: result == input, the documented in-place form.
+                std::vector<uECC_word_t> in_place = input_words;
+                uECC_vli_modInv(in_place.data(), in_place.data(), mod_words.data(),
+                                static_cast<wordcount_t>(words));
+                EXPECT_EQ(DecodeNativeVli(in_place.data(), words), expected);
+                EXPECT_EQ(in_place, result);
+                ++checked;
+            }
+        }
+    }
+    // 2 moduli x 11 inputs per curve, each checked in both aliasing modes. The
+    // counting assertion keeps a silently skipped case from passing.
+    EXPECT_EQ(checked, 2u * 11u * static_cast<unsigned>(EnabledCurves().size()));
 }
 
 TEST(EdgeCases, Secp256r1ValidXZeroPointWorksAcrossCompactAndVliApis) {

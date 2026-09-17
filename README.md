@@ -106,8 +106,21 @@ limitations and results.
 
 ### Performance impact
 
-Two comparisons are reported here, both in QEMU-simulated SysTick ticks under a
-fixed `-icount shift=0,align=off,sleep=off`. Both take the accepted OPT03 library
+> **Latest optimization (OPT04).** Relative to the feature-complete `05aaf97`
+> baseline, 270 paired QEMU measurements reduce verification's virtual SysTick
+> ticks by **13.296%–17.292%** and the other four measured operations' ticks by
+> **0.916%–4.191%**. Written-stack high-water never increases (262 pairings
+> decrease, eight are unchanged); static RAM is unchanged. Object text grows by
+> at most **1.168%**, and complete ELF ROM by at most **1.237%**. These are fixed-vector
+> emulator results, not physical MCU cycles or worst-case bounds. See the complete
+> method, compatibility checks and resource trade-offs in
+> [`docs/performance-opt04.md`](docs/performance-opt04.md). All tables below remain
+> the separate historical OPT03 measurements.
+
+The two comparisons below are the **historical OPT03 measurement**, both in
+QEMU-simulated SysTick ticks under a fixed `-icount shift=0,align=off,sleep=off`.
+They describe the OPT03 revision `674b800` and are not re-measured for later
+changes. Both take the accepted OPT03 library
 as the numerator, measured under the bench runner's `worktree` label with the frozen
 `uECC.c` SHA-256
 `bf78fed69aa9cc60c88a732912de687b7b9db8ad999181cff85260285d6c77b4`. **Table 1**
@@ -214,7 +227,11 @@ loadable ROM or RAM and is not reported as such here.
 #### Where the overhead comes from
 
 This is a source-level explanation of the shape of both tables, not a
-per-instruction profile. The historical upstream `541b3a7` multiplies with a co-Z
+per-instruction profile. It describes the OPT03 revision `674b800`, so the
+verification mechanism and the public-policy table below are retained here as the
+historical explanation of those measurements; the current verification path is
+described under *Compatibility and Security Notes*. The historical upstream
+`541b3a7` multiplies with a co-Z
 Montgomery ladder whose per-bit body is `XYcZ_addC()` plus `XYcZ_add()`; the fixed
 revision lineage (`8a385c57` / `4d2f412` and OPT03) instead uses
 complete Jacobian point operations with per-bit mask selection and adds explicit
@@ -348,8 +365,8 @@ are not duplicated here.
 
 Scalar multiplication keeps a fixed point-level schedule within each explicitly
 selected call policy, with no exceptional-secret-scalar fallback and no
-scalar-indexed point table. The policy is fixed by the call site and is never
-derived from the scalar. Secret scalars use the bounded policy: `compute_public`,
+scalar-indexed point table on any secret-scalar path. The policy is fixed by the
+call site and is never derived from the scalar. Secret scalars use the bounded policy: `compute_public`,
 `shared_secret`, `sign` and `make_key` run with a validated `0 < k < n` and a valid
 non-zero order-`n` point (`G`, or a validated public key) on a supported odd-order,
 cofactor-one curve, and inside that proven domain the accumulator cannot equal the
@@ -360,11 +377,16 @@ point-level work is skipped per secret bit, and the omission is a property of th
 validated call domain, not a statement about arbitrary inputs. `uECC_point_mult`,
 the full-storage VLI API, is a deliberately different policy: it accepts arbitrary
 stored scalars (for example `n+2`), so it computes both candidates
-unconditionally. Verification uses its own public policy: it computes its extra
-candidate on demand from the public intermediate-coordinate relation, handles the
-equal-point, opposite-point and infinity cases completely, and does not restore an
-incomplete co-Z precomputation. Random initial Jacobian coordinates and signing
-inverse blinding are retained when an RNG is configured. ECDH and verification
+unconditionally. Verification uses a complete public Shamir joint multiplication:
+it precomputes the affine `G+Q` and then performs, per bit, one public doubling
+plus a single addition only when the public index (a bit of `u1` plus twice the
+matching bit of `u2`) is non-zero, with the added affine point selected directly
+among `G`, `Q` and the precomputed `G+Q`. Those scalars and that index are public
+verification data, so selecting among these operands needs neither a secret-indexed
+lookup nor masked selection. The complete public mixed addition still handles `Q=G`, `Q=-G`,
+equal points and every intermediate infinity: neither an incomplete co-Z ladder nor
+an incomplete `G+Q` precomputation is restored. Random initial Jacobian coordinates
+and signing inverse blinding are retained when an RNG is configured. ECDH and verification
 reject invalid public points.
 
 **This is not an overall constant-time guarantee.** Field arithmetic, curve
@@ -375,10 +397,10 @@ RNG, coordinate and inverse blinding are unavailable. Passing functional tests,
 ASan or UBSan does not establish resistance to timing, cache, power or fault
 attacks. Use an independently audited implementation when those properties are
 required; leaking a signing nonce can compromise the long-term private key.
-The complete point operations still cost more time and stack than the historical
-upstream `541b3a7` (table 2 above); relative to the pre-optimization revision
-they reduce both in the recorded QEMU measurement. Re-measure both on the actual
-MCU/toolchain before deployment.
+The historical OPT03 comparisons above document its time and stack costs against
+upstream `541b3a7` and the earlier feature-complete revision. The OPT04 report
+instead compares against `05aaf97`; do not conflate those baselines. Re-measure
+time and stack on the actual MCU/toolchain before deployment.
 
 Deterministic signing now uses RFC 6979 `int2octets`, `bits2octets` and big-endian
 candidate decoding. **Its output changes from the former RFC-6979-like algorithm.**
