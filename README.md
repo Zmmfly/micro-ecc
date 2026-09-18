@@ -106,7 +106,18 @@ limitations and results.
 
 ### Performance impact
 
-> **Latest optimization (OPT04).** Relative to the feature-complete `05aaf97`
+> **Latest optimization (OPT06, based directly on OPT04).** Against `bb4b3d8`,
+> the four common private-scalar operations use **11.999%–18.669% fewer** QEMU
+> virtual SysTick ticks; verification uses **3.658%–15.378% fewer**. All 270
+> common-API pairings improve, with measured written-stack growth at most
+> **13.889%** and unchanged static RAM. Object text ranges from **−6.356% to
+> +12.128%**; complete ELF ROM from **−1.129% to +11.210%**. This is not a
+> universal size reduction: raw VLI `uECC_point_mult` also has a separately
+> measured **0.40%–2.61% slowdown**. See [the OPT06 report](docs/performance-opt06.md)
+> for full data, resource trade-offs and limits. These are fixed-vector emulator
+> measurements, not silicon cycles or worst-case bounds. OPT05 is not included.
+
+> **Previous optimization (OPT04).** Relative to the feature-complete `05aaf97`
 > baseline, 270 paired QEMU measurements reduce verification's virtual SysTick
 > ticks by **13.296%–17.292%** and the other four measured operations' ticks by
 > **0.916%–4.191%**. Written-stack high-water never increases (262 pairings
@@ -363,31 +374,30 @@ are not duplicated here.
 
 ### Compatibility and Security Notes
 
-Scalar multiplication keeps a fixed point-level schedule within each explicitly
-selected call policy, with no exceptional-secret-scalar fallback and no
-scalar-indexed point table on any secret-scalar path. The policy is fixed by the
-call site and is never derived from the scalar. Secret scalars use the bounded policy: `compute_public`,
-`shared_secret`, `sign` and `make_key` run with a validated `0 < k < n` and a valid
-non-zero order-`n` point (`G`, or a validated public key) on a supported odd-order,
-cofactor-one curve, and inside that proven domain the accumulator cannot equal the
-point being added, so the addition's doubling candidate is omitted. Every bit still
-doubles the accumulator and still runs the generic mixed
-addition with its opposite-point and infinity handling and the mask selection; no
-point-level work is skipped per secret bit, and the omission is a property of the
-validated call domain, not a statement about arbitrary inputs. `uECC_point_mult`,
-the full-storage VLI API, is a deliberately different policy: it accepts arbitrary
-stored scalars (for example `n+2`), so it computes both candidates
-unconditionally. Verification uses a complete public Shamir joint multiplication:
-it precomputes the affine `G+Q` and then performs, per bit, one public doubling
-plus a single addition only when the public index (a bit of `u1` plus twice the
-matching bit of `u2`) is non-zero, with the added affine point selected directly
-among `G`, `Q` and the precomputed `G+Q`. Those scalars and that index are public
-verification data, so selecting among these operands needs neither a secret-indexed
-lookup nor masked selection. The complete public mixed addition still handles `Q=G`, `Q=-G`,
-equal points and every intermediate infinity: neither an incomplete co-Z ladder nor
-an incomplete `G+Q` precomputation is restored. Random initial Jacobian coordinates
-and signing inverse blinding are retained when an RNG is configured. ECDH and verification
-reject invalid public points.
+Private scalar multiplication in `compute_public`, `shared_secret`, `sign` and
+`make_key` uses a fixed signed radix-4 schedule, only after validating `0 < k < n`
+and a nonzero order-n point on a supported cofactor-one curve with odd prime n>7.
+An odd representative is selected with masks, then each fixed window executes
+two doublings and one signed addition. The two Jacobian table entries P and 3P
+retain initial-coordinate randomization when an RNG is configured; selection
+reads fixed addresses rather than indexing memory by a secret digit. Signs are
+masked, not secret-dependent point-operation shortcuts. The last window always
+computes an additional doubling candidate and selects it by a mask for the
+possible equal-point cases. There is no exceptional-secret-scalar fallback.
+
+The recoded scalar temporarily occupies an internal local output buffer only
+after the input point has been copied; it is overwritten by the final point
+before byte-API output is published. The full-storage VLI `uECC_point_mult` stays
+on the original complete one-bit path, accepting arbitrary stored scalars,
+infinity and its existing output aliases; it does not use the bounded-window proof.
+
+Verification uses signed NAF digits of its two public scalars and batch-normalized
+G+Q/G-Q. It selects among signed G, Q and those combinations using public data.
+The mixed core handles equal, opposite and infinity cases completely, including
+Q=G and Q=-G, and supports an in-place public accumulator. Storage reuse preserves
+secp160r1 order padding and does not overwrite live scalars or point denominators.
+Signing inverse blinding, input validation, failure propagation and signature
+guards remain. See the OPT06 report for the precise domain proofs and trade-offs.
 
 **This is not an overall constant-time guarantee.** Field arithmetic, curve
 reduction, doubling internals and modular inversion still have data-dependent
@@ -398,8 +408,9 @@ ASan or UBSan does not establish resistance to timing, cache, power or fault
 attacks. Use an independently audited implementation when those properties are
 required; leaking a signing nonce can compromise the long-term private key.
 The historical OPT03 comparisons above document its time and stack costs against
-upstream `541b3a7` and the earlier feature-complete revision. The OPT04 report
-instead compares against `05aaf97`; do not conflate those baselines. Re-measure
+upstream `541b3a7` and the earlier feature-complete revision. OPT04 compares
+against `05aaf97`; OPT06 compares directly against OPT04 `bb4b3d8`, not OPT05.
+Do not conflate those baselines or combine aggregate range endpoints. Re-measure
 time and stack on the actual MCU/toolchain before deployment.
 
 Deterministic signing now uses RFC 6979 `int2octets`, `bits2octets` and big-endian

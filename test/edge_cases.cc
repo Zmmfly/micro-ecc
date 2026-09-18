@@ -322,6 +322,20 @@ void Append(std::vector<uint8_t> &destination,
     destination.insert(destination.end(), source.begin(), source.end());
 }
 
+// Alternating bit patterns over bits [0, order_bits - 2]. The top order bit
+// stays zero, so the value is below 2^(order_bits - 1) < n for every curve.
+// This pins the odd 161-bit secp160r1 order with a zero high bit; the low bit
+// of the pattern is 1 when ones_on_even_bits is true and 0 otherwise.
+Integer AlternatingBitPattern(unsigned order_bits, bool ones_on_even_bits) {
+    Integer value = Integer::Zero();
+    for (unsigned bit = 0; bit + 1 < order_bits; ++bit) {
+        if (((bit % 2) == 0) == ones_on_even_bits) {
+            value += Integer::Power2(bit);
+        }
+    }
+    return value;
+}
+
 class Rfc6979Sha256 {
 public:
     Rfc6979Sha256(const Integer &private_key,
@@ -457,6 +471,15 @@ int OneRng(uint8_t *destination, unsigned size) {
     const uECC_word_t one = 1;
     std::memset(destination, 0, size);
     std::memcpy(destination, &one, std::min<size_t>(size, sizeof(one)));
+    return 1;
+}
+
+int SevenRng(uint8_t *destination, unsigned size) {
+    // Non-unit projective Z for the secret-scalar path. This is a deterministic
+    // test callback, not an entropy source.
+    const uECC_word_t seven = 7;
+    std::memset(destination, 0, size);
+    std::memcpy(destination, &seven, std::min<size_t>(size, sizeof(seven)));
     return 1;
 }
 
@@ -895,6 +918,136 @@ TEST(EdgeCases, BoundedSecretMultiplicationMatchesIndependentRandomPoints) {
     }
 }
 
+// Independent coverage for the scheduled secret-scalar multiplication behind
+// uECC_compute_public_key and uECC_shared_secret. Every expected point comes
+// from Crypto++ and SHA-256 only: the library under test never produces an
+// expectation. The scalar set pins the small window digits 0..3 in low, high
+// and interior positions, the 3P precomputation (k = 3), the odd-length
+// 161-bit secp160r1 order with a zero high bit, and k = n - 1, whose trailing
+// window must not leave infinity selected. It also pins the signed-odd radix-4
+// window boundary: that schedule uses K = k (odd k) or K = n - k (even k), the
+// equal-point last window is reachable only for K = n - 2 or K = n - 6, and
+// every K is reached from the small scalar and from n - k itself, so a removed
+// last-window doubling fix cannot pass unnoticed. Buffers are built and
+// compared with the existing compact API helpers (ApiInteger /
+// ApiPublicKeyBytes), so no native word padding is assumed here.
+TEST(EdgeCases, SecretMultiplicationFixedWindowScalarsMatchCryptoPP) {
+    const std::array<Integer, 10> small_scalars = {
+        Integer(1), Integer(2), Integer(3), Integer(4), Integer(7),
+        Integer(8), Integer(12), Integer(15), Integer(16), Integer(17)};
+
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const ECP &ec = params.GetCurve();
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+
+        // Peer points: G, -G and one SHA-256 derived valid point. -G is the
+        // k = n - 1 public key and exercises an opposite-point window.
+        const ECP::Point generator = params.GetSubgroupGenerator();
+        const ECP::Point negative_generator = ec.Inverse(generator);
+        ASSERT_FALSE(negative_generator.identity);
+        ASSERT_TRUE(ec.Equal(negative_generator, params.ExponentiateBase(n - 1)));
+        std::array<uint8_t, SHA256::DIGESTSIZE> peer_digest{};
+        const std::string peer_seed = std::string(curve_case.name) + "-window-peer";
+        SHA256().CalculateDigest(peer_digest.data(),
+                                 reinterpret_cast<const uint8_t *>(peer_seed.data()),
+                                 peer_seed.size());
+        const Integer peer_d =
+            Decode(peer_digest.data(), peer_digest.size()) % (n - 1) + 1;
+        const ECP::Point derived_point = params.ExponentiateBase(peer_d);
+        ASSERT_FALSE(derived_point.identity);
+        const std::array<ECP::Point, 3> peer_points = {
+            generator, negative_generator, derived_point};
+
+        std::vector<Integer> scalars;
+        for (const Integer &value : small_scalars) {
+            scalars.push_back(value);
+        }
+        scalars.push_back(n - 4);
+        scalars.push_back(n - 3);
+        scalars.push_back(n - 2);
+        scalars.push_back(n - 1);
+        for (unsigned round = 0; round < 3; ++round) {
+            std::array<uint8_t, SHA256::DIGESTSIZE> digest{};
+            const std::string seed = std::string(curve_case.name) + "-window-" +
+                                     std::to_string(round);
+            SHA256().CalculateDigest(digest.data(),
+                                     reinterpret_cast<const uint8_t *>(seed.data()),
+                                     seed.size());
+            scalars.push_back(Decode(digest.data(), digest.size()) % (n - 1) + 1);
+        }
+        const Integer alternating_low_one = AlternatingBitPattern(order_bits, true);
+        const Integer alternating_low_zero = AlternatingBitPattern(order_bits, false);
+        scalars.push_back(alternating_low_one);
+        scalars.push_back(alternating_low_zero);
+        // Signed radix-4 window boundary. The equal-point addition in the last
+        // window is reachable only for K = n - 2 (k = 2 or k = n - 2) and
+        // K = n - 6 (k = 6 or k = n - 6); 2 and n - 2 are already listed above,
+        // so 6 and n - 6 complete the pair on every curve. secp160r1 reaches
+        // K = n - 6 through k = 6 as well as through k = n - 6, and secp224r1
+        // reaches K = n - 2 through k = 2 as well as through k = n - 2. The two
+        // adjacent odd values add further +-3 digit windows around the boundary.
+        scalars.push_back(Integer(5));
+        scalars.push_back(Integer(6));
+        scalars.push_back(n - 5);
+        scalars.push_back(n - 6);
+        // The accounting below uses the real vector size, so adding or removing
+        // a scalar can never leave a stale hardcoded total behind. This floor
+        // only guards against an accidentally emptied list.
+        ASSERT_GE(scalars.size(), 19u);
+        const unsigned scalar_count = static_cast<unsigned>(scalars.size());
+
+        const std::array<uECC_RNG_Function, 2> rngs = {
+            uECC_RNG_Function(nullptr), uECC_RNG_Function(&SevenRng)};
+
+        unsigned compute_cases = 0;
+        unsigned ecdh_cases = 0;
+        for (size_t si = 0; si < scalars.size(); ++si) {
+            const Integer &k = scalars[si];
+            SCOPED_TRACE("scalar #" + std::to_string(si));
+            ASSERT_GT(k, Integer::Zero()) << "the compact API needs a valid private key";
+            ASSERT_LT(k, n);
+            const std::vector<uint8_t> private_key = ApiInteger(k, order_bytes);
+            const std::vector<uint8_t> expected_public =
+                ApiPublicKeyBytes(params.ExponentiateBase(k), field_bytes);
+
+            for (uECC_RNG_Function rng : rngs) {
+                ScopedRng scoped_rng(rng);
+                std::vector<uint8_t> computed(2 * field_bytes);
+                ASSERT_EQ(uECC_compute_public_key(private_key.data(), computed.data(),
+                                                  curve_case.curve),
+                          1);
+                EXPECT_EQ(computed, expected_public);
+                ++compute_cases;
+
+                for (const ECP::Point &peer : peer_points) {
+                    const std::vector<uint8_t> peer_api =
+                        ApiPublicKeyBytes(peer, field_bytes);
+                    const ECP::Point expected_shared = ec.Multiply(k, peer);
+                    std::vector<uint8_t> secret(field_bytes);
+                    ASSERT_EQ(uECC_shared_secret(peer_api.data(), private_key.data(),
+                                                 secret.data(), curve_case.curve),
+                              1);
+                    EXPECT_EQ(secret, ApiInteger(expected_shared.x, field_bytes));
+                    ++ecdh_cases;
+                }
+            }
+        }
+        // Independent case accounting: 2 RNG modes x (1 public key + 3 peers)
+        // for every scalar actually in the list. A silently skipped scalar or
+        // peer, or an early return that never reaches the comparison, fails
+        // here. The expected counts are derived from scalars.size(), never from
+        // a hardcoded literal, so the list above cannot drift out of sync.
+        EXPECT_EQ(compute_cases, 2u * scalar_count);
+        EXPECT_EQ(ecdh_cases, 2u * 3u * scalar_count);
+    }
+}
+
 TEST(EdgeCases, PublicMixedAdditionHandlesEqualityAndOppositePoints) {
     ScopedRng no_rng(nullptr);
     for (const CurveCase &curve_case : EnabledCurves()) {
@@ -1109,6 +1262,144 @@ TEST(EdgeCases, VerifyRejectsJointInfinityForNegativeGeneratorPublicKey) {
 // the real group order n of every enabled curve. The cases pin the externally
 // observable inverse, so the internal cmp/add/sub sequence may be rewritten (for
 // example in terms of uECC_vli_modSub) without losing regression coverage.
+// Independent coverage for the public NAF joint multiplication in uECC_verify.
+// The joint scalars a = u1 = e/s and b = u2 = r/s are chosen by construction,
+// and every modulus and expected point comes from Crypto++ only. The same
+// construction reaches R = infinity for some (d, a, b) triples; those cases are
+// built with a reference-valid signature and must be rejected by both the
+// Crypto++ reference and the library under test, never skipped. The pair set
+// forces the high carry of the 3u term to be 0, 1 or 2, produces negative NAF
+// digits through the alternating and near-order scalars, and covers Q = G
+// (d = 1) and Q = -G (d = n - 1). This is the public verification path, so no
+// constant-time claim is made here.
+TEST(EdgeCases, VerifyPublicNafJointScalarsCoverCarriesAndNegativeDigits) {
+    ScopedRng no_rng(nullptr);
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        // 2^storage_bits / 3 straddles the carry boundary of the 3u term that
+        // the NAF schedule builds from u = u1 + 2*u2.
+        const unsigned storage_bits =
+            uECC_curve_num_n_words(curve_case.curve) * sizeof(uECC_word_t) * 8;
+        const Integer carry_scale = Integer::Power2(storage_bits) / Integer(3);
+
+        const Integer alternating_low_one = AlternatingBitPattern(order_bits, true);
+        const Integer alternating_low_zero = AlternatingBitPattern(order_bits, false);
+        ASSERT_GT(alternating_low_one, Integer::Zero());
+        ASSERT_GT(alternating_low_zero, Integer::Zero());
+        ASSERT_LT(alternating_low_one, n);
+        ASSERT_LT(alternating_low_zero, n);
+
+        std::vector<std::pair<Integer, Integer>> pairs = {
+            {Integer::Zero(), Integer::One()},
+            {Integer(3), Integer(2)},
+            {Integer(2), Integer(3)},
+            {Integer(7), Integer(7)},
+            {n - 1, Integer::One()},
+            {Integer::One(), n - 1},
+            {n - 2, n - 1},
+            {alternating_low_one, alternating_low_zero},
+        };
+        for (const Integer &candidate :
+             {carry_scale + Integer::One(), carry_scale - Integer::One()}) {
+            // Included only when the value is an in-range verification scalar;
+            // secp160r1 has no such candidate at any supported word size.
+            if (candidate > Integer::Zero() && candidate < n) {
+                pairs.push_back({candidate, Integer(2)});
+                pairs.push_back({Integer(2), candidate});
+            }
+        }
+        for (const auto &pair : pairs) {
+            ASSERT_GE(pair.first, Integer::Zero());
+            ASSERT_LT(pair.first, n);
+            // b = u2 must stay invertible modulo n, so it is always nonzero.
+            ASSERT_GT(pair.second, Integer::Zero());
+            ASSERT_LT(pair.second, n);
+        }
+
+        unsigned finite = 0;
+        unsigned rejected_infinity = 0;
+        unsigned constructed = 0;
+        // d = 1 gives Q = G, d = n - 1 gives Q = -G and d = 2 gives Q = 2G.
+        const std::array<Integer, 3> private_keys = {
+            Integer::One(), n - 1, Integer(2)};
+        for (const Integer &d : private_keys) {
+            const ECP::Point public_point = params.ExponentiateBase(d);
+            ASSERT_FALSE(public_point.identity);
+            const std::vector<uint8_t> public_api =
+                ApiPublicKeyBytes(public_point, field_bytes);
+            for (size_t pi = 0; pi < pairs.size(); ++pi) {
+                const Integer &a = pairs[pi].first;
+                const Integer &b = pairs[pi].second;
+                SCOPED_TRACE("pair #" + std::to_string(pi));
+                ++constructed;
+                const Integer joint = (a + a_times_b_mod_c(b, d, n)) % n;
+
+                if (joint == Integer::Zero()) {
+                    // R = (a + b*d)G = infinity. Any nonzero encodable r gives a
+                    // signature whose reference verification must fail because
+                    // the recovered point is the identity.
+                    const Integer r = params.GetSubgroupGenerator().x % n;
+                    ASSERT_GT(r, Integer::Zero());
+                    ASSERT_LE(r.ByteCount(), field_bytes);
+                    const Integer s = a_times_b_mod_c(r, b.InverseMod(n), n);
+                    ASSERT_GT(s, Integer::Zero());
+                    ASSERT_LE(s.ByteCount(), field_bytes);
+                    const Integer e = a_times_b_mod_c(a, s, n);
+                    const ReferenceSignature signature{r, s};
+                    ASSERT_FALSE(CryptoPPVerify(params, public_point, e, signature))
+                        << "the reference must reject the infinity result";
+                    const std::vector<uint8_t> raw =
+                        RawSignature(signature, field_bytes);
+                    const std::vector<uint8_t> hash =
+                        EncodeBits2IntInput(e, order_bits, order_bytes);
+                    EXPECT_EQ(uECC_verify(public_api.data(), hash.data(), hash.size(),
+                                          raw.data(), curve_case.curve),
+                              0)
+                        << "R = infinity must be rejected, never mapped to a point";
+                    ++rejected_infinity;
+                    continue;
+                }
+
+                const ECP::Point R = params.ExponentiateBase(joint);
+                ASSERT_FALSE(R.identity) << "a nonzero joint scalar cannot be infinity";
+                const Integer r = R.x % n;
+                ASSERT_GT(r, Integer::Zero());
+                ASSERT_LE(r.ByteCount(), field_bytes)
+                    << "r must fit the compact signature (secp160r1 is 20 bytes)";
+                const Integer s = a_times_b_mod_c(r, b.InverseMod(n), n);
+                ASSERT_GT(s, Integer::Zero());
+                ASSERT_LE(s.ByteCount(), field_bytes)
+                    << "s must fit the compact signature (secp160r1 is 20 bytes)";
+                const Integer e = a_times_b_mod_c(a, s, n);
+                const ReferenceSignature signature{r, s};
+                const std::vector<uint8_t> raw = RawSignature(signature, field_bytes);
+                const std::vector<uint8_t> hash =
+                    EncodeBits2IntInput(e, order_bits, order_bytes);
+
+                // e/s = a and r/s = b, so the Crypto++ reference recovers the
+                // constructed R before the library under test is consulted.
+                ASSERT_TRUE(CryptoPPVerify(params, public_point, e, signature));
+                EXPECT_EQ(uECC_verify(public_api.data(), hash.data(), hash.size(),
+                                      raw.data(), curve_case.curve),
+                          1);
+                ++finite;
+            }
+        }
+        EXPECT_EQ(constructed, static_cast<unsigned>(pairs.size()) * 3u);
+        EXPECT_EQ(finite + rejected_infinity, constructed);
+        EXPECT_GT(rejected_infinity, 0u)
+            << "the construction must reach R = infinity at least once";
+        EXPECT_GT(finite, 0u);
+        EXPECT_GT(n, Integer(7));
+    }
+}
+
 TEST(EdgeCases, VliModInverseMatchesReference) {
     unsigned checked = 0;
     for (const CurveCase &curve_case : EnabledCurves()) {
