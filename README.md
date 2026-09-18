@@ -106,7 +106,20 @@ limitations and results.
 
 ### Performance impact
 
-> **Latest optimization (OPT06, based directly on OPT04).** Against `bb4b3d8`,
+> **Latest optimization (OPT07, based on OPT06 `352981c`).** All 270 common-API
+> pairings improve: the four private-scalar operations use **9.347%–15.691% fewer**
+> QEMU virtual SysTick ticks, and verification **0.833%–3.619% fewer**. Maximum
+> measured written-stack growth is **12.955%** (largest absolute increase: 128 B);
+> verification changes by −16…+8 B, and static RAM is unchanged. Code grows in
+> all 54 configurations: object text **+4.245%–20.132%**, complete ELF ROM
+> **+2.481%–9.737%**. Shared mask-selection hardening costs raw VLI point
+> multiplication **0.016%–1.934% more ticks**, with −8…+8 B stack changes.
+> This is not an all-API speedup or a recovery of OPT06's older VLI slowdown.
+> See [the OPT07 report](docs/performance-opt07.md) for the full paired matrix,
+> compiler-codegen checks, rejected variants and limitations. These are emulator
+> measurements, not silicon cycles or worst-case bounds.
+
+> **Previous optimization (OPT06, based directly on OPT04).** Against `bb4b3d8`,
 > the four common private-scalar operations use **11.999%–18.669% fewer** QEMU
 > virtual SysTick ticks; verification uses **3.658%–15.378% fewer**. All 270
 > common-API pairings improve, with measured written-stack growth at most
@@ -117,7 +130,7 @@ limitations and results.
 > for full data, resource trade-offs and limits. These are fixed-vector emulator
 > measurements, not silicon cycles or worst-case bounds. OPT05 is not included.
 
-> **Previous optimization (OPT04).** Relative to the feature-complete `05aaf97`
+> **Earlier optimization (OPT04).** Relative to the feature-complete `05aaf97`
 > baseline, 270 paired QEMU measurements reduce verification's virtual SysTick
 > ticks by **13.296%–17.292%** and the other four measured operations' ticks by
 > **0.916%–4.191%**. Written-stack high-water never increases (262 pairings
@@ -375,11 +388,11 @@ are not duplicated here.
 ### Compatibility and Security Notes
 
 Private scalar multiplication in `compute_public`, `shared_secret`, `sign` and
-`make_key` uses a fixed signed radix-4 schedule, only after validating `0 < k < n`
-and a nonzero order-n point on a supported cofactor-one curve with odd prime n>7.
+`make_key` uses a fixed signed radix-8 schedule, only after validating `0 < k < n`
+and a nonzero order-n point on a supported cofactor-one curve with odd prime n>31.
 An odd representative is selected with masks, then each fixed window executes
-two doublings and one signed addition. The two Jacobian table entries P and 3P
-retain initial-coordinate randomization when an RNG is configured; selection
+three doublings and one signed addition. The four Jacobian table entries
+P, 3P, 5P and 7P retain initial-coordinate randomization with an RNG; selection
 reads fixed addresses rather than indexing memory by a secret digit. Signs are
 masked, not secret-dependent point-operation shortcuts. The last window always
 computes an additional doubling candidate and selects it by a mask for the
@@ -396,12 +409,21 @@ G+Q/G-Q. It selects among signed G, Q and those combinations using public data.
 The mixed core handles equal, opposite and infinity cases completely, including
 Q=G and Q=-G, and supports an in-place public accumulator. Storage reuse preserves
 secp160r1 order padding and does not overwrite live scalars or point denominators.
-Signing inverse blinding, input validation, failure propagation and signature
-guards remain. See the OPT06 report for the precise domain proofs and trade-offs.
+The final comparison stays projective: it checks X against r*Z² and, where
+r+n<p, (r+n)*Z², rejecting infinity, out-of-field representatives and addition
+overflow without a final field inversion. Signing inverse blinding, input
+validation, failure propagation and signature guards remain. See the
+[OPT07 report](docs/performance-opt07.md) for domain proofs and trade-offs.
+
+Shared selection uses a compiler value barrier, arithmetic equality flags and
+XOR-based digit indexing to address the observed branch-based lowering of masks.
+The GNU/Clang barrier uses empty inline assembly; other compilers use a volatile
+fallback. Selected GCC/Clang ARM code and actual GCC benchmark ELFs were inspected,
+not every possible build. A value barrier is not a CPU fence or a side-channel proof.
 
 **This is not an overall constant-time guarantee.** Field arithmetic, curve
 reduction, doubling internals and modular inversion still have data-dependent
-behavior, and compiler-generated code has not been constant-time audited.
+behavior, and compiler-generated code has not received a complete constant-time audit.
 Key/nonce validation and signing retries also vary the total API work. With no
 RNG, coordinate and inverse blinding are unavailable. Passing functional tests,
 ASan or UBSan does not establish resistance to timing, cache, power or fault
@@ -410,6 +432,7 @@ required; leaking a signing nonce can compromise the long-term private key.
 The historical OPT03 comparisons above document its time and stack costs against
 upstream `541b3a7` and the earlier feature-complete revision. OPT04 compares
 against `05aaf97`; OPT06 compares directly against OPT04 `bb4b3d8`, not OPT05.
+OPT07 compares against OPT06 `352981c`; it does not merge the OPT05 branch.
 Do not conflate those baselines or combine aggregate range endpoints. Re-measure
 time and stack on the actual MCU/toolchain before deployment.
 

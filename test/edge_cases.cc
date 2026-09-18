@@ -46,24 +46,29 @@ struct CurveCase {
     const char *name;
     uECC_Curve curve;
     OID oid;
+    // The curve's order is larger than its field (secp160r1) and the field
+    // element x = 0 is on the curve, i.e. b is a quadratic residue mod p. In
+    // the supported set that holds for secp192r1 and secp256r1 only, so the
+    // r + n == p boundary is testable there and nowhere else.
+    bool x0_false_match_applicable;
 };
 
 std::vector<CurveCase> EnabledCurves() {
     std::vector<CurveCase> curves;
 #if uECC_SUPPORTS_secp160r1
-    curves.push_back({"secp160r1", uECC_secp160r1(), secp160r1()});
+    curves.push_back({"secp160r1", uECC_secp160r1(), secp160r1(), false});
 #endif
 #if uECC_SUPPORTS_secp192r1
-    curves.push_back({"secp192r1", uECC_secp192r1(), secp192r1()});
+    curves.push_back({"secp192r1", uECC_secp192r1(), secp192r1(), true});
 #endif
 #if uECC_SUPPORTS_secp224r1
-    curves.push_back({"secp224r1", uECC_secp224r1(), secp224r1()});
+    curves.push_back({"secp224r1", uECC_secp224r1(), secp224r1(), false});
 #endif
 #if uECC_SUPPORTS_secp256r1
-    curves.push_back({"secp256r1", uECC_secp256r1(), secp256r1()});
+    curves.push_back({"secp256r1", uECC_secp256r1(), secp256r1(), true});
 #endif
 #if uECC_SUPPORTS_secp256k1
-    curves.push_back({"secp256k1", uECC_secp256k1(), secp256k1()});
+    curves.push_back({"secp256k1", uECC_secp256k1(), secp256k1(), false});
 #endif
     return curves;
 }
@@ -504,6 +509,45 @@ std::vector<uECC_word_t> NativePoint(const ECP::Point &point, uECC_Curve curve) 
     return result;
 }
 
+// Builds the curve point with a prescribed x coordinate using Crypto++
+// number theory only (Jacobi symbol + ModularSquareRoot) and verifies the
+// result on the curve. Returns false when x is out of range or the right-hand
+// side is not a quadratic residue, so callers can treat "no such point"
+// explicitly. This reaches field boundaries (x >= n, x = p - 1) that repeated
+// base-point multiplication would only hit with negligible probability.
+bool TryCurvePointAtX(const DL_GroupParameters_EC<ECP> &params,
+                      const Integer &x,
+                      bool odd_y,
+                      ECP::Point *out) {
+    const ECP &ec = params.GetCurve();
+    const Integer p = ec.FieldSize();
+    if (x < Integer::Zero() || x >= p) {
+        return false;
+    }
+    Integer rhs = a_times_b_mod_c(a_times_b_mod_c(x, x, p), x, p);
+    rhs = (a_times_b_mod_c(ec.GetA(), x, p) + rhs + ec.GetB()) % p;
+    if (rhs < Integer::Zero()) {
+        rhs += p;
+    }
+    Integer y;
+    if (rhs == Integer::Zero()) {
+        y = Integer::Zero();
+    } else {
+        if (CryptoPP::Jacobi(rhs, p) != 1) {
+            return false;
+        }
+        y = CryptoPP::ModularSquareRoot(rhs, p);
+    }
+    if (y.IsOdd() != odd_y) {
+        y = p - y;
+    }
+    if (a_times_b_mod_c(y, y, p) != rhs) {
+        return false;
+    }
+    *out = ECP::Point(x, y);
+    return !out->identity && ec.VerifyPoint(*out);
+}
+
 }  // namespace
 
 TEST(EdgeCases, Secp256r1GeneratorAndNegativeGeneratorVerifyK7E1) {
@@ -924,11 +968,15 @@ TEST(EdgeCases, BoundedSecretMultiplicationMatchesIndependentRandomPoints) {
 // expectation. The scalar set pins the small window digits 0..3 in low, high
 // and interior positions, the 3P precomputation (k = 3), the odd-length
 // 161-bit secp160r1 order with a zero high bit, and k = n - 1, whose trailing
-// window must not leave infinity selected. It also pins the signed-odd radix-4
-// window boundary: that schedule uses K = k (odd k) or K = n - k (even k), the
-// equal-point last window is reachable only for K = n - 2 or K = n - 6, and
-// every K is reached from the small scalar and from n - k itself, so a removed
-// last-window doubling fix cannot pass unnoticed. Buffers are built and
+// window must not leave infinity selected.
+// It also pins the signed-odd radix-4 window boundary: that schedule uses
+// K = k (odd k) or K = n - k (even k), the equal-point last window is reachable
+// only for K = n - 2 or K = n - 6, and every K is reached from the small scalar
+// and from n - k itself, so a removed last-window doubling fix cannot pass
+// unnoticed. The radix-8 set is built the same way: K in
+// {n - 2, n - 6, n - 10, n - 14} pins its final-window repair, and scalars at
+// the 3 * (ceil(num_n_bits / 3) - 1) top-window boundary pin the highest digit
+// group when num_n_bits is not a multiple of three. Buffers are built and
 // compared with the existing compact API helpers (ApiInteger /
 // ApiPublicKeyBytes), so no native word padding is assumed here.
 TEST(EdgeCases, SecretMultiplicationFixedWindowScalarsMatchCryptoPP) {
@@ -996,6 +1044,30 @@ TEST(EdgeCases, SecretMultiplicationFixedWindowScalarsMatchCryptoPP) {
         scalars.push_back(Integer(6));
         scalars.push_back(n - 5);
         scalars.push_back(n - 6);
+        // Signed radix-8 window boundary (w = ceil(num_n_bits / 3)). Its
+        // final-window equal-point repair is reachable for K in
+        // {n - 2, n - 6, n - 10, n - 14}; 2, 6, n - 2 and n - 6 are above, so
+        // 10, 14, n - 10 and n - 14 complete the set on every curve. Odd k uses
+        // K = k and even k uses K = n - k, so each value pins the boundary from
+        // both directions.
+        scalars.push_back(Integer(10));
+        scalars.push_back(Integer(14));
+        scalars.push_back(n - 10);
+        scalars.push_back(n - 14);
+        // Top radix-8 window. The most significant 3-bit digit group starts at
+        // bit 3 * (w - 1) and is shorter than three bits whenever num_n_bits is
+        // not a multiple of three; these scalars pin that group and the
+        // num_n_bits ceil-3 boundary. They are added only when they are valid
+        // private keys, which every enabled curve allows.
+        const unsigned radix8_windows = (order_bits + 2) / 3;
+        for (const Integer &candidate :
+             {Integer::Power2(order_bits - 1),
+              Integer::Power2(3 * (radix8_windows - 1)),
+              Integer::Power2(3 * (radix8_windows - 1)) - Integer::One()}) {
+            if (candidate > Integer::Zero() && candidate < n) {
+                scalars.push_back(candidate);
+            }
+        }
         // The accounting below uses the real vector size, so adding or removing
         // a scalar can never leave a stale hardcoded total behind. This floor
         // only guards against an accidentally emptied list.
@@ -1270,8 +1342,14 @@ TEST(EdgeCases, VerifyRejectsJointInfinityForNegativeGeneratorPublicKey) {
 // Crypto++ reference and the library under test, never skipped. The pair set
 // forces the high carry of the 3u term to be 0, 1 or 2, produces negative NAF
 // digits through the alternating and near-order scalars, and covers Q = G
-// (d = 1) and Q = -G (d = n - 1). This is the public verification path, so no
-// constant-time claim is made here.
+// (d = 1) and Q = -G (d = n - 1). The small odd/even pairs (3,2), (5,2), (2,3)
+// and (2,5) additionally pin the low digits shared by every signed recoding of
+// the joint scalars: each pair is one odd and one even scalar, so the odd one
+// contributes a non-zero low digit while the even one shifts with digit 0, and
+// the 5 pairs force the low digit of 5 = 3 + 2 to be negative (5 mod 4 == 1 is
+// represented as 5 - 4) instead of the plain low bit. This test keeps its NAF
+// name until a joint-signed-digit recoding candidate is accepted. This is the
+// public verification path, so no constant-time claim is made here.
 TEST(EdgeCases, VerifyPublicNafJointScalarsCoverCarriesAndNegativeDigits) {
     ScopedRng no_rng(nullptr);
     for (const CurveCase &curve_case : EnabledCurves()) {
@@ -1298,7 +1376,9 @@ TEST(EdgeCases, VerifyPublicNafJointScalarsCoverCarriesAndNegativeDigits) {
         std::vector<std::pair<Integer, Integer>> pairs = {
             {Integer::Zero(), Integer::One()},
             {Integer(3), Integer(2)},
+            {Integer(5), Integer(2)},
             {Integer(2), Integer(3)},
+            {Integer(2), Integer(5)},
             {Integer(7), Integer(7)},
             {n - 1, Integer::One()},
             {Integer::One(), n - 1},
@@ -1398,6 +1478,283 @@ TEST(EdgeCases, VerifyPublicNafJointScalarsCoverCarriesAndNegativeDigits) {
         EXPECT_GT(finite, 0u);
         EXPECT_GT(n, Integer(7));
     }
+}
+
+// API-level regression for the projective final comparison in uECC_verify. A
+// candidate may keep the recovered point in Jacobian form and decide
+// X == (r + j*n) * Z^2 (mod p) instead of mapping to affine first, so this test
+// pins the externally observable contract: the recovered affine x reduced
+// modulo n must still equal r, with the same finite/infinity rejection. Every
+// point, signature and expected r comes from Crypto++ only (a point at a
+// prescribed x is built from the Jacobi symbol and ModularSquareRoot and then
+// re-verified on the curve); the library under test never produces an
+// expectation. The cases force
+//   - a recovered x strictly between n and p, where only j = 1 can match,
+//   - x = p - n, where r + n == p exactly and j must stay 0,
+//   - x = p - 1 whenever that field element is on the curve,
+//   - the near-maximum r below p for secp160r1, whose 161-bit order carries a
+//     zero padding word above the 160-bit field (byte order padding),
+//   - secp160r1 signatures with r >= p, which can never match x mod n < p,
+//   - the point at infinity, whose internal sentinel is x = y = z = 0, so a
+//     comparison that skips the finite check would accept 0 == r*0.
+TEST(EdgeCases, VerifyProjectiveFinalComparePreservesAffineModN) {
+    ScopedRng no_rng(nullptr);
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const ECP &ec = params.GetCurve();
+        const Integer p = ec.FieldSize();
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+
+        // Q = R with e = 0 and s = r gives u1 = 0 and u2 = 1, so verification
+        // recovers exactly R and accepts iff r == R.x mod n. r is derived from
+        // the constructed point, never from the library.
+        const auto round_trip = [&](const ECP::Point &point, bool expected) {
+            const Integer r = point.x % n;
+            ASSERT_GT(r, Integer::Zero());
+            const ReferenceSignature signature{r, r};
+            const std::vector<uint8_t> raw = RawSignature(signature, field_bytes);
+            const std::vector<uint8_t> hash =
+                EncodeBits2IntInput(Integer::Zero(), order_bits, order_bytes);
+            const std::vector<uint8_t> public_api =
+                ApiPublicKeyBytes(point, field_bytes);
+            EXPECT_EQ(CryptoPPVerify(params, point, Integer::Zero(), signature),
+                      expected)
+                << "the Crypto++ reference disagreed";
+            EXPECT_EQ(uECC_verify(public_api.data(), hash.data(), hash.size(),
+                                  raw.data(), curve_case.curve),
+                      expected ? 1 : 0);
+        };
+
+        // Positive coverage. Each required boundary asserts that the expected
+        // x was actually constructed, so shrinking a search window cannot
+        // silently retire a case (no shared "at least one case ran" flag).
+        {
+            ECP::Point point;
+            if (TryCurvePointAtX(params, p - 1, false, &point)) {
+                // Only some orders have p - 1 on the curve (secp192r1 here);
+                // the required boundaries below are asserted unconditionally.
+                SCOPED_TRACE("x = p - 1");
+                round_trip(point, true);
+            }
+        }
+        if (p > n) {
+            // j = 0 at the exact p boundary: r + n == p must still be accepted,
+            // but only through the j = 0 candidate. Required.
+            ECP::Point boundary;
+            ASSERT_TRUE(TryCurvePointAtX(params, p - n, false, &boundary))
+                << "x = p - n must be on the curve for this order";
+            {
+                SCOPED_TRACE("x = p - n (r + n == p)");
+                round_trip(boundary, true);
+            }
+
+            // Smallest x >= n + 1 on the curve: only j = 1 matches. Required.
+            bool found_j1 = false;
+            for (Integer x = n + Integer::One(); x < p && x < n + Integer(64); ++x) {
+                ECP::Point point;
+                if (TryCurvePointAtX(params, x, false, &point)) {
+                    SCOPED_TRACE("x = n + r (j = 1)");
+                    round_trip(point, true);
+                    found_j1 = true;
+                    break;
+                }
+            }
+            ASSERT_TRUE(found_j1)
+                << "the j = 1 branch must be reachable on every p > n curve";
+        } else {
+            // n > p (secp160r1): no field element reaches [p, n), so the
+            // largest accepted r sits just below p and the 161-bit order word
+            // above the 160-bit field must stay zero on both sides. Required.
+            ASSERT_GE(order_bytes, field_bytes + 1u);
+            bool found_largest = false;
+            for (Integer x = p - Integer::One(); x > p - Integer(256); --x) {
+                ECP::Point point;
+                if (TryCurvePointAtX(params, x, false, &point)) {
+                    SCOPED_TRACE("largest x < p (order padding)");
+                    round_trip(point, true);
+                    found_largest = true;
+                    break;
+                }
+            }
+            ASSERT_TRUE(found_largest)
+                << "a largest in-field x must exist for the n > p padding case";
+            // r >= p cannot equal any x mod n = x < p. s = 1 and e = 1 keep
+            // the signature well formed and inside the 20-byte component width.
+            const Integer max_field = Integer::Power2(8u * (unsigned)field_bytes);
+            ASSERT_LT(p, max_field);
+            std::vector<Integer> unreachable = {p, p + Integer::One()};
+            if (max_field - Integer::One() < n) {
+                unreachable.push_back(max_field - Integer::One());
+            }
+            for (const Integer &r : unreachable) {
+                SCOPED_TRACE("n > p, r >= p");
+                ASSERT_GE(r, p);
+                ASSERT_LT(r, n);
+                const ReferenceSignature signature{r, Integer::One()};
+                const std::vector<uint8_t> raw =
+                    RawSignature(signature, field_bytes);
+                const std::vector<uint8_t> hash =
+                    EncodeBits2IntInput(Integer::One(), order_bits, order_bytes);
+                const std::vector<uint8_t> public_api =
+                    ApiPublicKeyBytes(params.GetSubgroupGenerator(), field_bytes);
+                EXPECT_FALSE(CryptoPPVerify(params, params.GetSubgroupGenerator(),
+                                            Integer::One(), signature));
+                EXPECT_EQ(uECC_verify(public_api.data(), hash.data(), hash.size(),
+                                      raw.data(), curve_case.curve),
+                          0)
+                    << "r >= p cannot equal x mod n when n > p";
+            }
+        }
+
+        // u1 = u2 = 1 against Q = -G recovers the point at infinity. The
+        // internal sentinel is x = y = z = 0, so a comparison that skips the
+        // finite check would accept 0 == r*0 and must be caught here.
+        {
+            const ECP::Point negative = ec.Inverse(params.GetSubgroupGenerator());
+            ASSERT_FALSE(negative.identity);
+            const ReferenceSignature signature{Integer::One(), Integer::One()};
+            const std::vector<uint8_t> raw = RawSignature(signature, field_bytes);
+            const std::vector<uint8_t> hash =
+                EncodeBits2IntInput(Integer::One(), order_bits, order_bytes);
+            const std::vector<uint8_t> public_api =
+                ApiPublicKeyBytes(negative, field_bytes);
+            EXPECT_FALSE(CryptoPPVerify(params, negative, Integer::One(), signature));
+            EXPECT_EQ(uECC_verify(public_api.data(), hash.data(), hash.size(),
+                                  raw.data(), curve_case.curve),
+                      0)
+                << "R = infinity must be rejected by the finite check";
+        }
+    }
+}
+
+// Deliberate false-match regressions for the projective final comparison. Each
+// case is a *valid* ECDSA signature (e = 0, s = r, Q = R) that the reference
+// rejects, and each one specifically fails if the predicate forgets a
+// different guard, so a single "true" round trip cannot stand in for them:
+//   (1) n > p: r = p + x with a small on-curve x. Reducing r modulo p maps it
+//       onto X, so a missing r < p guard accepts it even though r >= p can
+//       never be a valid answer (the field is smaller than the order).
+//   (2) p > n: X = 0 and r = p - n, so r + n == p exactly. Treating the
+//       addition as inclusive (<= p) matches p * Z^2 == 0 == X; the p boundary
+//       must stay exclusive. This case needs x = 0 on the curve, i.e. b a
+//       quadratic residue mod p: true for secp192r1 and secp256r1, false for
+//       secp224r1 and secp256k1 (and secp160r1 is n > p). It is therefore
+//       asserted on exactly the curves where it is constructible; a build made
+//       only of the others still needs a local synthetic internal-predicate
+//       test for this boundary, which is documented here rather than failed.
+//   (3) p > n: r = 2^(8*field_bytes) - n + x, so r + n overflows the field
+//       width by exactly x. Discarding that addition carry yields X again.
+// Every expected rejection comes from Crypto++ first; the library under test is
+// only consulted afterwards.
+TEST(EdgeCases, VerifyProjectiveFinalCompareRejectsDeliberateFalseMatches) {
+    ScopedRng no_rng(nullptr);
+    unsigned x0_applicable = 0;
+    unsigned x0_covered = 0;
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const ECP &ec = params.GetCurve();
+        const Integer p = ec.FieldSize();
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        const Integer field_scale = Integer::Power2(8u * (unsigned)field_bytes);
+
+        // e = 0 and s = r give u1 = 0 and u2 = 1, so verification must recover
+        // exactly the public point R; r is the deliberately mismatched value.
+        const auto expect_reject = [&](const ECP::Point &point,
+                                       const Integer &r) {
+            ASSERT_GT(r, Integer::Zero());
+            ASSERT_LT(r, n);
+            ASSERT_LE(r.ByteCount(), field_bytes)
+                << "r must fit the compact signature component";
+            const ReferenceSignature signature{r, r};
+            const std::vector<uint8_t> raw = RawSignature(signature, field_bytes);
+            const std::vector<uint8_t> hash =
+                EncodeBits2IntInput(Integer::Zero(), order_bits, order_bytes);
+            const std::vector<uint8_t> public_api =
+                ApiPublicKeyBytes(point, field_bytes);
+            ASSERT_FALSE(CryptoPPVerify(params, point, Integer::Zero(), signature))
+                << "the Crypto++ reference must reject this signature";
+            EXPECT_EQ(uECC_verify(public_api.data(), hash.data(), hash.size(),
+                                  raw.data(), curve_case.curve),
+                      0);
+        };
+
+        if (n > p) {
+            // (1) r = p + x < n with a small on-curve x, and r != x.
+            const Integer limit = std::min(n, field_scale) - p;
+            ASSERT_GT(limit, Integer::One());
+            bool found = false;
+            for (Integer x = Integer::One(); x < limit && x < Integer(256); ++x) {
+                ECP::Point point;
+                if (!TryCurvePointAtX(params, x, false, &point)) {
+                    continue;
+                }
+                const Integer r = p + x;
+                ASSERT_NE(r, x);
+                ASSERT_LT(r, n);
+                ASSERT_LT(r, field_scale);
+                SCOPED_TRACE("case (1): r = p + x (missing r < p guard)");
+                expect_reject(point, r);
+                found = true;
+                break;
+            }
+            ASSERT_TRUE(found) << "no usable n > p false-match case was built";
+        } else {
+            // (2) X = 0 and r = p - n, so r + n == p exactly. See the header
+            // comment: required exactly on the curves where x = 0 is a point.
+            if (curve_case.x0_false_match_applicable) {
+                ++x0_applicable;
+                ECP::Point zero_point;
+                ASSERT_TRUE(
+                    TryCurvePointAtX(params, Integer::Zero(), false, &zero_point))
+                    << "x = 0 must be on the curve for this order";
+                ASSERT_FALSE(zero_point.identity);
+                const Integer r = p - n;
+                ASSERT_GT(r, Integer::Zero());
+                ASSERT_LT(r, n);
+                SCOPED_TRACE("case (2): X = 0, r + n == p (inclusive boundary)");
+                expect_reject(zero_point, r);
+                ++x0_covered;
+            }
+
+            // (3) r = 2^(8*field_bytes) - n + x, so r + n overflows by x.
+            const Integer headroom = Integer::Two() * n - field_scale;
+            ASSERT_GT(headroom, Integer::One());
+            bool found = false;
+            for (Integer x = Integer::One(); x < headroom && x < Integer(256); ++x) {
+                ECP::Point point;
+                if (!TryCurvePointAtX(params, x, false, &point)) {
+                    continue;
+                }
+                const Integer r = field_scale - n + x;
+                ASSERT_GT(r, Integer::Zero());
+                ASSERT_LT(r, n);
+                ASSERT_NE(r, x);
+                ASSERT_EQ(r + n, field_scale + x)
+                    << "the construction must overflow the field width by x";
+                SCOPED_TRACE("case (3): r + n = 2^(8*field_bytes) + x (dropped carry)");
+                expect_reject(point, r);
+                found = true;
+                break;
+            }
+            ASSERT_TRUE(found) << "no usable p > n overflow false-match case was built";
+        }
+    }
+    // Every curve that declares x = 0 on the curve and p > n must have run
+    // case (2); the count is derived from the enabled curve list, so a build
+    // containing only secp224r1/secp256k1/secp160r1 has nothing to fail here
+    // while a secp192r1 or secp256r1 build can never silently drop the case.
+    EXPECT_EQ(x0_covered, x0_applicable)
+        << "the r + n == p case was skipped on a curve where x = 0 is a point";
 }
 
 TEST(EdgeCases, VliModInverseMatchesReference) {
