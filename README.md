@@ -1,39 +1,293 @@
-micro-ecc
-==========
+# micro-ecc
 
 [English](README.md) | [简体中文](README.zh_CN.md)
 
-A small and fast ECDH and ECDSA implementation for 8-bit, 32-bit, and 64-bit processors.
+A small C implementation of ECDH and ECDSA for 8-, 32- and 64-bit processors.
+Start with the porting guide, then check interoperability and total resource costs.
+Repository tests, security notes and historical measurements follow.
 
-The static version of micro-ecc (ie, where the curve was selected at compile-time) can be found in the "static" branch.
+## Use micro-ecc in your project
 
-Features
---------
+Start with **P-256 (`secp256r1`, also called `prime256v1`) + SHA-256 + the default
+big-endian API**, then trim curves or tune your build. The 32/64-byte sizes below
+apply only to P-256.
 
- * Fixed point-operation scheduling with optional randomization (see security notes below).
- * Written in C, with optional GCC inline assembly for AVR, ARM and Thumb platforms.
- * Supports 8, 32, and 64-bit architectures.
- * Small code size.
- * No dynamic memory allocation.
- * Support for 5 standard curves: secp160r1, secp192r1, secp224r1, secp256r1, and secp256k1.
- * BSD 2-clause license.
+### 1. Copy the files and add the source
 
-Usage Notes
------------
-### Point Representation
-Compressed points are represented in the standard format as defined in http://www.secg.org/sec1-v2.pdf; uncompressed points are represented in standard format, but without the `0x04` prefix. All functions except `uECC_decompress()` only accept uncompressed points; use `uECC_compress()` and `uECC_decompress()` to convert between compressed and uncompressed point representations.
+Keep these files together, add their directory to the include path, and **compile
+only `uECC.c` as a C source file**:
 
-Private keys are represented in the standard format.
+```text
+uECC.c  uECC.h  uECC_vli.h  types.h
+curve-specific.inc  platform-specific.inc
+asm*.inc   (keep all assembly include files from the repository root)
+```
 
-### Using the Code
+The library includes `.inc` files itself; do not compile them separately. Retain
+`LICENSE.txt`. Application code only needs `#include "uECC.h"`, but keep `uECC_vli.h` even without the low-level
+VLI API. The library needs no heap or OpenSSL/Crypto++ dependency; do not copy the
+test suite onto the device. Use a C99 toolchain with `stdint.h`; see Compilation
+Notes below for ARM/AVR flags.
 
-I recommend just copying (or symlink) the uECC files into your project. Then just `#include "uECC.h"` to use the micro-ecc functions.
+### 2. Choose the configuration
 
-For use with Arduino, you can use the Library Manager to download micro-ecc (**Sketch**=>**Include Library**=>**Manage Libraries**). You can then use uECC just like any other Arduino library (uECC should show up in the **Sketch**=>**Import Library** submenu).
+Set macros in the project build options for **both `uECC.c` and its callers**;
+defining them only in `main.c` does not configure the library.
 
-See uECC.h for documentation for each function.
+| Configuration | Default | Porting guidance |
+|---|---|---|
+| `uECC_SUPPORTS_<curve>` | All five enabled | For P-256 only, keep `uECC_SUPPORTS_secp256r1=1` and set the secp160r1/secp192r1/secp224r1/secp256k1 macros to 0 |
+| `uECC_OPTIMIZATION_LEVEL` | `2` | Start here; measure speed, code and stack before changing it |
+| `uECC_VLI_NATIVE_LITTLE_ENDIAN` | `0` | Keep this for interoperability; a little-endian CPU does not require setting it to 1 |
+| `uECC_PLATFORM` / `uECC_WORD_SIZE` | Auto-detected | Normally leave these alone; if the toolchain cannot use the assembly, try portable C with `uECC_PLATFORM=0` and revalidate |
+| `uECC_SUPPORT_COMPRESSED_POINT` | `1` | Set to 0 if public-key compression/decompression is not needed |
 
-### Building and Testing with Xmake
+Ordinary signing/verification needs no `uECC_ENABLE_VLI_API`; leave dedicated
+squaring (`uECC_SQUARE_FUNC`) at its default 0 initially. All options are in
+`uECC.h` / `uECC_vli.h`.
+
+### 3. Supply randomness, hashing and keys
+
+- **Randomness:** before key generation or `uECC_sign()`, initialize a platform
+  TRNG or reliable CSPRNG, then call `ecc_init()` below. `app_random_bytes` must
+  fill every requested byte and return 1, or return 0 on failure. Do not use
+  `rand()`, clock ticks or fixed test RNGs. Verification alone needs no RNG or private key.
+- **Hashing:** micro-ecc does not hash the message for you. Implement
+  `app_sha256` using your SDK, hardware or hash library to produce a 32-byte digest.
+  Both parties must hash exactly the same serialized message bytes.
+- **Keys:** after configuring the RNG, provision a key pair with
+  `uECC_make_key(pub, priv, uECC_secp256r1())`, check for return 1 and store it
+  securely; do not generate a new key for each message. Use `uECC_compute_public_key()`
+  to derive a public key from an existing private key. Never send the private key;
+  verification needs a preinstalled or authenticated public key, not one blindly trusted
+  because it arrived with the message.
+
+For P-256, the private key is **32 B**, the public key is **64 B `X || Y` without
+`0x04`**, and the signature is **64 B `r || s`, not DER**. Check received lengths
+and encodings before calling the API. A valid curve point is not proof of its
+owner's identity. Query the size APIs when changing curves rather than reusing these lengths.
+
+### 4. Sign and verify a message
+
+The two `app_*` functions below are **adapters you implement, not library APIs**.
+Map your SDK's result to 1 for success or 0 for failure. The example shows the call flow:
+
+```c
+#include <stddef.h>
+#include "uECC.h"
+
+/* Application adapters, NOT micro-ecc functions: 1 = success, 0 = failure. */
+extern int app_random_bytes(uint8_t *dest, unsigned size);
+extern int app_sha256(const uint8_t *message, size_t length, uint8_t digest[32]);
+
+void ecc_init(void) { /* Call once, after the platform RNG is ready. */
+    uECC_set_rng(app_random_bytes);
+}
+
+/* P-256, default big-endian API; caller supplies correctly sized buffers. */
+int sign_message(const uint8_t private_key[32], const uint8_t *message,
+                 size_t length, uint8_t signature[64]) {
+    uint8_t digest[32];
+    if (app_sha256(message, length, digest) != 1) {
+        return 0;
+    }
+    return uECC_sign(private_key, digest, sizeof(digest), signature, uECC_secp256r1());
+}
+
+int verify_message(const uint8_t trusted_public_key[64], const uint8_t *message,
+                   size_t length, const uint8_t signature[64]) {
+    uint8_t digest[32];
+    if (app_sha256(message, length, digest) != 1) {
+        return 0;
+    }
+    return uECC_verify(trusted_public_key, digest, sizeof(digest), signature,
+                       uECC_secp256r1());
+}
+```
+
+**Signer:** load the stored private key → hash the message → sign → send the message
+and signature only after return 1. **Verifier:** select the trusted public key and
+check lengths → hash the received message again → verify → accept only on return 1.
+Do not consume outputs after return 0. A verification-only build needs just
+`verify_message()` and the SHA-256 adapter; omit the example's `ecc_init()`,
+`sign_message()` and RNG adapter.
+
+For repeatable signatures, use `uECC_sign_deterministic()` with a supplied
+`uECC_HashContext`; a secure RNG is still recommended for blinding. See `uECC.h`
+for that interface. Signatures do not encrypt messages or prevent replay by themselves;
+include and check a sequence number/version in the signed data when replay protection is needed.
+
+## Compatibility with the original version
+
+**Conclusion:** normal-case bidirectional interoperability was
+verified for the default compact big-endian API
+(`uECC_VLI_NATIVE_LITTLE_ENDIAN=0`), not unconditional backward compatibility for
+all inputs. No claim is made for the original native-little-endian padding/layout,
+low-level VLI interoperability or real MCU/AVR execution from these host tests.
+
+**Recorded result: OPT07 `de74866` versus original `541b3a7`.** On Linux with
+GCC 15.2.0 and Clang 21.1.8, the original was built without patches and OPT07
+from its own working-tree snapshot. The matrix covers all five curves, all nine old/new
+1-, 4- and 8-byte word-size pairs, and three message cases per curve:
+**18/18 workers accepted, 270 normal cases, 8,892 checks passed, zero unexpected
+failures**.
+
+- Public-key bytes agree with an independent reference; keys generated by either
+  version can be recomputed by the other. Cross-version ECDH secrets agree.
+- Randomized and deterministic signatures verify in both directions, including
+  self-verification and independent-reference checks. Compressed public keys
+  round-trip through the other implementation.
+- In this corpus, all **270 deterministic signature byte comparisons differed**,
+  but each implementation repeated its own signature consistently and both
+  versions verified the other's signatures. Different deterministic bytes are
+  therefore **not** a wire-format incompatibility; byte-for-byte signature
+  expectations from the old RFC-6979-like implementation must not be assumed.
+
+**Known original-version limitations remain:**
+
+1. For `d=1` on all five curves, the original rejects public-key generation;
+   the current version correctly produces G.
+2. For secp256r1 with `Q=G`, message representative `e=1` and nonce `k=7`, the
+   current verifier accepts the independently valid signature, while the original
+   verifier incorrectly rejects it.
+
+The run separately confirmed **108 expected legacy-limit observations** (six
+curve-specific checks repeated across 18 workers). These confirm old failures;
+**they are not counted as successful interoperability**.
+
+## OpenSSL and Crypto++ interoperability
+
+**Conclusion:** the repaired implementation has
+passed key/public-key consistency, ECDH and bidirectional ECDSA signature tests
+within the suites' documented curve coverage. The OpenSSL suite covers
+secp192r1, secp224r1, secp256r1 and secp256k1. Use the same curve and message
+hash, and convert representations correctly: the default micro-ecc API takes
+raw private scalars, public keys as `X || Y`, and signatures as `r || s`.
+PEM/DER key containers and DER-encoded signatures must be parsed/converted first;
+they cannot be passed directly as these raw buffers.
+
+This does **not** mean the original version is generally incompatible with
+OpenSSL or Crypto++. Normal inputs can interoperate, but its known boundary bugs
+can reject a valid signature or fail public-key generation (see the original-version
+results above). These are implementation defects, not a different ECDSA protocol.
+Nor does this claim that the original was run through the full current
+OpenSSL/Crypto++ suites: the pinned-original regression is a separate test.
+
+In particular, secp160r1 has a 161-bit order while micro-ecc retains **20 bytes
+per signature component**. An external component must fit that width; never
+silently truncate a larger value. The dedicated Crypto++ external-signature suite
+skips this curve and the OpenSSL suite excludes it, so their passing results must
+not be extended to unconditional secp160r1 signature compatibility. Byte-for-byte
+equality of deterministic signatures is separate from successful verification.
+
+## Performance and resources versus the original
+
+**Conclusion:** most private-operation configurations are near the original's
+speed or slightly faster, and verification has a clear net gain. Code and stack
+remain larger: this is not an across-the-board faster-and-smaller replacement.
+The following is a **direct OPT07 `de74866` versus original `541b3a7` measurement**.
+Ticks are QEMU virtual SysTick values, not physical MCU cycles. Stack numbers
+are observed written high-water marks, not worst-case bounds.
+
+### Speed
+
+Negative tick changes mean fewer ticks; positive changes mean more.
+
+| Operation | Tick change range | Median paired change | Faster / slower pairs |
+|---|---:|---:|---:|
+| compute_public | −10.58%…+1.63% | −1.19% | 47 / 7 |
+| shared_secret | −10.77%…+1.65% | −1.11% | 47 / 7 |
+| sign | −9.17%…+1.17% | −1.14% | 47 / 7 |
+| verify | −15.71%…−6.65% | −12.94% | 54 / 0 |
+| make_key | −10.44%…+1.68% | −1.20% | 47 / 7 |
+
+**242 pairs are faster and 28 are slower.** The four private operations have
+median tick reductions of about **1.1%–1.2%**; verification improves by
+**6.65%–15.71%**. Medians are across measured configuration pairs, not all inputs.
+`sign` measures randomized signing, not RFC 6979 deterministic signing.
+
+### Resources
+
+| Resource | Absolute increase over original | Relative increase |
+|---|---:|---:|
+| Written-stack high-water | +16…+344 B | +1.778%…+40.625% |
+| Library object text | +1,446…+11,056 B | +9.230%…+37.621% |
+| Benchmark ELF ROM | +1,532…+11,412 B | +9.149%…+30.092% |
+| Static RAM | 0 B | 0% |
+
+**The single-round +12.955% stack figure is OPT07 versus OPT06. It is not the
+cumulative change from the original, and the per-round 15% budget is not a
+cumulative 15% limit.** For a representative M4/P-256/O2/lib2/all build,
+compute_public changes from 158921 to 156841 ticks (−1.31%), but stack rises from
+836 to 1076 B (+28.71%); verify changes from 187692 to 170577 ticks (−9.12%),
+with stack 876→916 B (+4.57%).
+
+Only the five common operations that succeeded on both sides enter the speed
+table. The original fails the separate `d=1` diagnostic in **54/54 configurations**;
+OPT07 passes all 54, and no ratio is assigned to the original's failed path.
+
+<details>
+<summary>Measurement scope, resource examples and limitations</summary>
+
+This is a separate measurement of **OPT07 `de74866` against the unmodified
+original `541b3a7`**, not against OPT06 and not a multiplication of earlier
+percentage ranges. The matched M0/M4 matrix uses the same firmware, toolchain
+and build options: seven groups, **108 builds, 324 QEMU processes, 270 successful
+common-operation pairs and 54 resource configurations**, with three processes
+and three iterations per configuration/revision.
+
+The five main groups cover all five curves: O2/lib2/all, O3/lib2/all,
+O3/lib4/all, Os/lib2/all and O2/lib2/single. Two VLI-enabled P-256 groups add
+O2/lib2/all and O3/lib4/all; these still time the named high-level APIs, not raw
+VLI point multiplication. The tables report tick changes relative to the original.
+
+All 270 operation pairs use more written stack, and all 54 resource configurations
+have more code. The largest relative stack increase includes M0/secp192r1/Os/lib2/all
+ECDH: **768→1080 B (+40.625%)**. Maximum byte and percentage increases need not
+come from the same cell. The largest code-growth configuration is VLI=1,
+M0/P-256/O3/lib4: object text **29388→40444 B**, benchmark ELF ROM **37924→49336 B**.
+The ELF includes the benchmark firmware; its whole file size additionally includes
+debug information and is not Flash usage.
+
+The original fails the separate `d=1` diagnostic in **54/54 configurations**;
+OPT07 passes all 54. No timing ratio is assigned to that failed original path.
+The strict whole-run comparator rejects these original failure records, which
+were retained; the five main operations were paired separately only after both
+sides passed correctness, sample/repeat and timer/stack guards. None of their
+270 pairs was discarded. This does not mean the original passed every test.
+
+The original already had coordinate blinding; the differences
+must not be attributed to an absence of blinding there. More complete point
+handling, validation and encoding/RFC 6979 fixes are part of the current
+implementation, but the measured cost is not proof that every equivalent repair
+must cost this much or that optimization has reached a ceiling. These are QEMU
+virtual ticks and observed written-stack peaks, not silicon cycles or worst-case
+bounds. The direct-run evidence is retained locally under `build/opt07-vs-original/`.
+
+</details>
+
+For the OPT07-versus-OPT06 incremental results, proofs and resource trade-offs,
+see the [OPT07 report](docs/performance-opt07.md). Earlier rounds are retained in
+the historical appendix below; their range endpoints must not be combined.
+
+## Building this repository
+
+The BSD 2-clause library supports secp160r1, secp192r1, secp224r1, secp256r1
+and secp256k1, with optional GCC assembly for AVR/ARM/Thumb. API details are in `uECC.h`.
+
+<details>
+<summary>Other integration routes and point formats</summary>
+
+The compile-time single-curve static version is in the `static` branch.
+Arduino users can use Library Manager (**Sketch** → **Include Library** → **Manage Libraries**);
+verify the installed revision before relying on this branch's fixes and measurements.
+Compressed points follow [SEC1](http://www.secg.org/sec1-v2.pdf); uncompressed API
+points are `X || Y` without `0x04`. Use `uECC_compress()` / `uECC_decompress()` to
+convert; verification and ECDH take uncompressed points, and decompression is not validation.
+
+</details>
+
+### Build with Xmake
 
 Build the `microecc` static library:
 
@@ -66,27 +320,9 @@ bidirectional signature interoperability, RFC 6979 signing vectors and
 suite skips secp160r1 because of its signature component width; the OpenSSL suite
 covers secp192r1, secp224r1, secp256r1 and secp256k1.
 
-**OpenSSL/Crypto++ compatibility conclusion:** the repaired implementation has
-passed key/public-key consistency, ECDH and bidirectional ECDSA signature tests
-within the suites' documented curve coverage. Use the same curve and message
-hash, and convert representations correctly: the default micro-ecc API takes
-raw private scalars, public keys as `X || Y`, and signatures as `r || s`.
-PEM/DER key containers and DER-encoded signatures must be parsed/converted first;
-they cannot be passed directly as these raw buffers.
+## Running and reproducing tests
 
-This does **not** mean the original version is generally incompatible with
-OpenSSL or Crypto++. Normal inputs can interoperate, but its known boundary bugs
-can reject a valid signature or fail public-key generation (see the original-version
-results below). These are implementation defects, not a different ECDSA protocol.
-Nor does this claim that the original was run through the full current
-OpenSSL/Crypto++ suites: the pinned-original regression is a separate test.
-
-In particular, secp160r1 has a 161-bit order while micro-ecc retains **20 bytes
-per signature component**. An external component must fit that width; never
-silently truncate a larger value. The dedicated Crypto++ external-signature suite
-skips this curve and the OpenSSL suite excludes it, so their passing results must
-not be extended to unconditional secp160r1 signature compatibility. Byte-for-byte
-equality of deterministic signatures is separate from successful verification.
+### Word-size and byte-order regressions
 
 Run the edge regressions across 1-, 4- and 8-byte words and both API byte orders:
 
@@ -102,6 +338,8 @@ variants run on the host; they do not validate ARM/AVR assembly on real hardware
 The older interoperability suites assume all curves and the default big-endian
 API; use the edge-regression target for customized curve/byte-order builds.
 
+### Original/current interoperability
+
 Test the current working tree against the unmodified original `541b3a7`:
 
 ```sh
@@ -110,50 +348,17 @@ python3 scripts/test_legacy_interop.py --quick  # word4 -> word4
 python3 scripts/test_legacy_interop.py --cc cc clang  # both compilers
 ```
 
-**Recorded result: OPT07 `de74866` versus original `541b3a7`.** On Linux with
-GCC 15.2.0 and Clang 21.1.8, the original was built without patches and OPT07
-from its own working-tree snapshot. The matrix covers all five curves, all nine old/new
-1-, 4- and 8-byte word-size pairs, and three message cases per curve:
-**18/18 workers accepted, 270 normal cases, 8,892 checks passed, zero unexpected
-failures**.
-
-- Public-key bytes agree with an independent reference; keys generated by either
-  version can be recomputed by the other. Cross-version ECDH secrets agree.
-- Randomized and deterministic signatures verify in both directions, including
-  self-verification and independent-reference checks. Compressed public keys
-  round-trip through the other implementation.
-- In this corpus, all **270 deterministic signature byte comparisons differed**,
-  but each implementation repeated its own signature consistently and both
-  versions verified the other's signatures. Different deterministic bytes are
-  therefore **not** a wire-format incompatibility; byte-for-byte signature
-  expectations from the old RFC-6979-like implementation must not be assumed.
-
-**Known original-version limitations remain:**
-
-1. For `d=1` on all five curves, the original rejects public-key generation;
-   the current version correctly produces G.
-2. For secp256r1 with `Q=G`, message representative `e=1` and nonce `k=7`, the
-   current verifier accepts the independently valid signature, while the original
-   verifier incorrectly rejects it.
-
-The run separately confirmed **108 expected legacy-limit observations** (six
-curve-specific checks repeated across 18 workers). These confirm old failures;
-**they are not counted as successful interoperability**.
-
-**Compatibility conclusion:** normal-case bidirectional interoperability was
-verified for the default compact big-endian API
-(`uECC_VLI_NATIVE_LITTLE_ENDIAN=0`), not unconditional backward compatibility for
-all inputs. No claim is made for the original native-little-endian padding/layout,
-low-level VLI interoperability or real MCU/AVR execution from these host tests.
 The standalone test requires the pinned Git object or a hash-verified
 `--legacy-dir`; nothing is fetched automatically. See
 [legacy interoperability](docs/legacy-interoperability.md) for prerequisites,
 offline use, output and the precise compatibility limits.
 
+### QEMU benchmarks
+
 Run the bare-metal cross-compiled benchmarks under QEMU:
 
 ```sh
-# default: secp256r1 x both boards x baseline/mid/current, -O2, 3 repeats
+# default: secp256r1 x both boards x baseline/mid/worktree, -O2, 3 repeats
 python3 scripts/bench_qemu.py
 # full matrix, -Os size comparison
 python3 scripts/bench_qemu.py --curves all --opt O2
@@ -174,7 +379,94 @@ every build path and report row. The numbers are QEMU-simulated and are not
 silicon measurements; see `docs/qemu-performance.md` for the methodology,
 limitations and results.
 
-### Performance impact
+## Compatibility and Security Notes
+
+**This is not an overall constant-time guarantee.** Field arithmetic, curve
+reduction, doubling internals and modular inversion still have data-dependent
+behavior, and compiler-generated code has not received a complete constant-time audit.
+Key/nonce validation and signing retries also vary the total API work. With no
+RNG, coordinate and inverse blinding are unavailable. Passing functional tests,
+ASan or UBSan does not establish resistance to timing, cache, power or fault
+attacks. Use an independently audited implementation when those properties are
+required; leaking a signing nonce can compromise the long-term private key.
+
+### Serialization and deterministic signing
+
+Deterministic signing now uses RFC 6979 `int2octets`, `bits2octets` and big-endian
+candidate decoding. **Its output changes from the former RFC-6979-like algorithm.**
+The signing guards are unchanged by this optimization: the private-key range
+check, the `r mod n` reduction with a non-zero check on the reduced value and the
+zero-`s` rejection are still present (the nonce range check and the zero-`X` check
+already existed in the historical upstream).
+Native little-endian mode changes the public API byte order only; HMAC inputs
+and hash-callback outputs use the canonical RFC/digest octet encoding. RNG
+failures abort signing rather than silently selecting a different deterministic
+nonce. The secp160r1 signature format remains two 20-byte components; candidates
+whose `s` needs 21 bytes are retried, so this format cannot represent every
+standard secp160r1 signature.
+
+Byte API buffers remain tightly packed and need no word padding, including the
+21-byte secp160r1 private key and 20-/28-byte coordinates. Decompression retains
+its legacy void API: it is not validation. Call `uECC_valid_public_key()` before
+using an untrusted decompressed point outside the validating ECDH/verify APIs.
+
+<details>
+<summary>Private-window, verification and compiler-barrier mechanisms</summary>
+
+Private scalar multiplication in `compute_public`, `shared_secret`, `sign` and
+`make_key` uses a fixed signed radix-8 schedule, only after validating `0 < k < n`
+and a nonzero order-n point on a supported cofactor-one curve with odd prime n>31.
+An odd representative is selected with masks, then each fixed window executes
+three doublings and one signed addition. The four Jacobian table entries
+P, 3P, 5P and 7P retain initial-coordinate randomization with an RNG; selection
+reads fixed addresses rather than indexing memory by a secret digit. Signs are
+masked, not secret-dependent point-operation shortcuts. The last window always
+computes an additional doubling candidate and selects it by a mask for the
+possible equal-point cases. There is no exceptional-secret-scalar fallback.
+
+The recoded scalar temporarily occupies an internal local output buffer only
+after the input point has been copied; it is overwritten by the final point
+before byte-API output is published. The full-storage VLI `uECC_point_mult` stays
+on the original complete one-bit path, accepting arbitrary stored scalars,
+infinity and its existing output aliases; it does not use the bounded-window proof.
+
+Verification uses signed NAF digits of its two public scalars and batch-normalized
+G+Q/G-Q. It selects among signed G, Q and those combinations using public data.
+The mixed core handles equal, opposite and infinity cases completely, including
+Q=G and Q=-G, and supports an in-place public accumulator. Storage reuse preserves
+secp160r1 order padding and does not overwrite live scalars or point denominators.
+The final comparison stays projective: it checks X against r*Z² and, where
+r+n<p, (r+n)*Z², rejecting infinity, out-of-field representatives and addition
+overflow without a final field inversion. Signing inverse blinding, input
+validation, failure propagation and signature guards remain. See the
+[OPT07 report](docs/performance-opt07.md) for domain proofs and trade-offs.
+
+Shared selection uses a compiler value barrier, arithmetic equality flags and
+XOR-based digit indexing to address the observed branch-based lowering of masks.
+The GNU/Clang barrier uses empty inline assembly; other compilers use a volatile
+fallback. Selected GCC/Clang ARM code and actual GCC benchmark ELFs were inspected,
+not every possible build. A value barrier is not a CPU fence or a side-channel proof.
+
+</details>
+
+## Compilation Notes
+
+These are build guidelines, not a claim that every platform was validated in this revision.
+
+* Should compile with any C/C++ compiler that supports stdint.h (this includes Visual Studio 2013).
+* If you want to change the defaults for any of the uECC compile-time options (such as `uECC_OPTIMIZATION_LEVEL`), you must change them in your Makefile or similar so that uECC.c is compiled with the desired values (ie, compile uECC.c with `-DuECC_OPTIMIZATION_LEVEL=3` or whatever).
+* When compiling for a Thumb-1 platform, you must use the `-fomit-frame-pointer` GCC option (this is enabled by default when compiling with `-O1` or higher).
+* When compiling for an ARM/Thumb-2 platform with `uECC_OPTIMIZATION_LEVEL` >= 3, you must use the `-fomit-frame-pointer` GCC option (this is enabled by default when compiling with `-O1` or higher).
+* When compiling for AVR, you must have optimizations enabled (compile with `-O1` or higher).
+* When building for Windows, you will need to link in the `advapi32.lib` system library.
+
+## Historical optimization details
+
+Current conclusions are above. The appendix preserves earlier baselines, tables
+and instruction-count analysis for traceability; it is not a new OPT07 measurement.
+
+<details>
+<summary>Expand OPT07 incremental results and OPT03–OPT06 history</summary>
 
 > **Latest optimization (OPT07, based on OPT06 `352981c`).** All 270 common-API
 > pairings improve: the four private-scalar operations use **9.347%–15.691% fewer**
@@ -189,76 +481,12 @@ limitations and results.
 > compiler-codegen checks, rejected variants and limitations. These are emulator
 > measurements, not silicon cycles or worst-case bounds.
 
-#### OPT07 versus the original upstream: direct comparison
-
-This is a separate measurement of **OPT07 `de74866` against the unmodified
-original `541b3a7`**, not against OPT06 and not a multiplication of earlier
-percentage ranges. The matched M0/M4 matrix uses the same firmware, toolchain
-and build options: seven groups, **108 builds, 324 QEMU processes, 270 successful
-common-operation pairs and 54 resource configurations**, with three processes
-and three iterations per configuration/revision.
-
-The five main groups cover all five curves: O2/lib2/all, O3/lib2/all,
-O3/lib4/all, Os/lib2/all and O2/lib2/single. Two VLI-enabled P-256 groups add
-O2/lib2/all and O3/lib4/all; these still time the named high-level APIs, not raw
-VLI point multiplication. Values below are **tick changes relative to the
-original**: negative means fewer ticks, positive means more.
-
-| Operation | Tick change range | Median paired change | Faster / slower pairs |
-|---|---:|---:|---:|
-| compute_public | −10.58%…+1.63% | −1.19% | 47 / 7 |
-| shared_secret | −10.77%…+1.65% | −1.11% | 47 / 7 |
-| sign | −9.17%…+1.17% | −1.14% | 47 / 7 |
-| verify | −15.71%…−6.65% | −12.94% | 54 / 0 |
-| make_key | −10.44%…+1.68% | −1.20% | 47 / 7 |
-
-**242 pairs are faster and 28 are slower.** The four private operations have
-median tick reductions of only about **1.1%–1.2%** against the original;
-verification improves by **6.65%–15.71%** in all measured configurations.
-These medians are across configuration pairs, not averages over all inputs.
-`sign` measures randomized signing, not RFC 6979 deterministic signing.
-
-| Resource | Absolute increase over original | Relative increase |
-|---|---:|---:|
-| Written-stack high-water | +16…+344 B | +1.778%…+40.625% |
-| Library object text | +1,446…+11,056 B | +9.230%…+37.621% |
-| Benchmark ELF ROM | +1,532…+11,412 B | +9.149%…+30.092% |
-| Static RAM | 0 B | 0% |
-
-All 270 operation pairs use more written stack, and all 54 resource configurations
-have more code. The largest relative stack increase includes M0/secp192r1/Os/lib2/all
-ECDH: **768→1080 B (+40.625%)**. Maximum byte and percentage increases need not
-come from the same cell. The largest code-growth configuration is VLI=1,
-M0/P-256/O3/lib4: object text **29388→40444 B**, benchmark ELF ROM **37924→49336 B**.
-The ELF includes the benchmark firmware; its whole file size additionally includes
-debug information and is not Flash usage.
-
-**The earlier +12.955% stack figure is only OPT07 versus OPT06. It is not the
-cumulative change from the original, and the per-round 15% budget is not a
-cumulative 15% limit.** For a representative M4/P-256/O2/lib2/all build,
-compute_public changes from 158921 to 156841 ticks (−1.31%), but stack rises from
-836 to 1076 B (+28.71%); verify changes from 187692 to 170577 ticks (−9.12%),
-with stack 876→916 B (+4.57%).
-
-The original fails the separate `d=1` diagnostic in **54/54 configurations**;
-OPT07 passes all 54. No timing ratio is assigned to that failed original path.
-The strict whole-run comparator rejects these original failure records, which
-were retained; the five main operations were paired separately only after both
-sides passed correctness, sample/repeat and timer/stack guards. None of their
-270 pairs was discarded. This does not mean the original passed every test.
-
-**Bottom line:** much of the speed cost of the correctness repairs has been
-recovered, with a clear net verification gain, but stack and code costs have not
-been recovered. This is not an across-the-board faster-and-smaller replacement
-for the original. The original already had coordinate blinding; the differences
-must not be attributed to an absence of blinding there. More complete point
-handling, validation and encoding/RFC 6979 fixes are part of the current
-implementation, but the measured cost is not proof that every equivalent repair
-must cost this much or that optimization has reached a ceiling. These are QEMU
-virtual ticks and observed written-stack peaks, not silicon cycles or worst-case
-bounds. The direct-run evidence is retained locally under `build/opt07-vs-original/`.
-
-#### Historical per-round optimization summaries
+The historical OPT03 comparisons in this appendix document its time and stack costs against
+upstream `541b3a7` and the earlier feature-complete revision. OPT04 compares
+against `05aaf97`; OPT06 compares directly against OPT04 `bb4b3d8`, not OPT05.
+OPT07 compares against OPT06 `352981c`; it does not merge the OPT05 branch.
+Do not conflate those baselines or combine aggregate range endpoints. Re-measure
+time and stack on the actual MCU/toolchain before deployment.
 
 > **Previous optimization (OPT06, based directly on OPT04).** Against `bb4b3d8`,
 > the four common private-scalar operations use **11.999%–18.669% fewer** QEMU
@@ -526,80 +754,4 @@ Exact counts, the P-256 example, the calibration and the reproduction steps are 
 [`docs/instruction-comparison.md`](docs/instruction-comparison.md); the long tables
 are not duplicated here.
 
-### Compatibility and Security Notes
-
-Private scalar multiplication in `compute_public`, `shared_secret`, `sign` and
-`make_key` uses a fixed signed radix-8 schedule, only after validating `0 < k < n`
-and a nonzero order-n point on a supported cofactor-one curve with odd prime n>31.
-An odd representative is selected with masks, then each fixed window executes
-three doublings and one signed addition. The four Jacobian table entries
-P, 3P, 5P and 7P retain initial-coordinate randomization with an RNG; selection
-reads fixed addresses rather than indexing memory by a secret digit. Signs are
-masked, not secret-dependent point-operation shortcuts. The last window always
-computes an additional doubling candidate and selects it by a mask for the
-possible equal-point cases. There is no exceptional-secret-scalar fallback.
-
-The recoded scalar temporarily occupies an internal local output buffer only
-after the input point has been copied; it is overwritten by the final point
-before byte-API output is published. The full-storage VLI `uECC_point_mult` stays
-on the original complete one-bit path, accepting arbitrary stored scalars,
-infinity and its existing output aliases; it does not use the bounded-window proof.
-
-Verification uses signed NAF digits of its two public scalars and batch-normalized
-G+Q/G-Q. It selects among signed G, Q and those combinations using public data.
-The mixed core handles equal, opposite and infinity cases completely, including
-Q=G and Q=-G, and supports an in-place public accumulator. Storage reuse preserves
-secp160r1 order padding and does not overwrite live scalars or point denominators.
-The final comparison stays projective: it checks X against r*Z² and, where
-r+n<p, (r+n)*Z², rejecting infinity, out-of-field representatives and addition
-overflow without a final field inversion. Signing inverse blinding, input
-validation, failure propagation and signature guards remain. See the
-[OPT07 report](docs/performance-opt07.md) for domain proofs and trade-offs.
-
-Shared selection uses a compiler value barrier, arithmetic equality flags and
-XOR-based digit indexing to address the observed branch-based lowering of masks.
-The GNU/Clang barrier uses empty inline assembly; other compilers use a volatile
-fallback. Selected GCC/Clang ARM code and actual GCC benchmark ELFs were inspected,
-not every possible build. A value barrier is not a CPU fence or a side-channel proof.
-
-**This is not an overall constant-time guarantee.** Field arithmetic, curve
-reduction, doubling internals and modular inversion still have data-dependent
-behavior, and compiler-generated code has not received a complete constant-time audit.
-Key/nonce validation and signing retries also vary the total API work. With no
-RNG, coordinate and inverse blinding are unavailable. Passing functional tests,
-ASan or UBSan does not establish resistance to timing, cache, power or fault
-attacks. Use an independently audited implementation when those properties are
-required; leaking a signing nonce can compromise the long-term private key.
-The historical OPT03 comparisons above document its time and stack costs against
-upstream `541b3a7` and the earlier feature-complete revision. OPT04 compares
-against `05aaf97`; OPT06 compares directly against OPT04 `bb4b3d8`, not OPT05.
-OPT07 compares against OPT06 `352981c`; it does not merge the OPT05 branch.
-Do not conflate those baselines or combine aggregate range endpoints. Re-measure
-time and stack on the actual MCU/toolchain before deployment.
-
-Deterministic signing now uses RFC 6979 `int2octets`, `bits2octets` and big-endian
-candidate decoding. **Its output changes from the former RFC-6979-like algorithm.**
-The signing guards are unchanged by this optimization: the private-key range
-check, the `r mod n` reduction with a non-zero check on the reduced value and the
-zero-`s` rejection are still present (the nonce range check and the zero-`X` check
-already existed in the historical upstream).
-Native little-endian mode changes the public API byte order only; HMAC inputs
-and hash-callback outputs use the canonical RFC/digest octet encoding. RNG
-failures abort signing rather than silently selecting a different deterministic
-nonce. The secp160r1 signature format remains two 20-byte components; candidates
-whose `s` needs 21 bytes are retried, so this format cannot represent every
-standard secp160r1 signature.
-
-Byte API buffers remain tightly packed and need no word padding, including the
-21-byte secp160r1 private key and 20-/28-byte coordinates. Decompression retains
-its legacy void API: it is not validation. Call `uECC_valid_public_key()` before
-using an untrusted decompressed point outside the validating ECDH/verify APIs.
-
-### Compilation Notes
-
- * Should compile with any C/C++ compiler that supports stdint.h (this includes Visual Studio 2013).
- * If you want to change the defaults for any of the uECC compile-time options (such as `uECC_OPTIMIZATION_LEVEL`), you must change them in your Makefile or similar so that uECC.c is compiled with the desired values (ie, compile uECC.c with `-DuECC_OPTIMIZATION_LEVEL=3` or whatever).
- * When compiling for a Thumb-1 platform, you must use the `-fomit-frame-pointer` GCC option (this is enabled by default when compiling with `-O1` or higher).
- * When compiling for an ARM/Thumb-2 platform with `uECC_OPTIMIZATION_LEVEL` >= 3, you must use the `-fomit-frame-pointer` GCC option (this is enabled by default when compiling with `-O1` or higher).
- * When compiling for AVR, you must have optimizations enabled (compile with `-O1` or higher).
- * When building for Windows, you will need to link in the `advapi32.lib` system library.
+</details>
