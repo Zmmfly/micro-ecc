@@ -1,0 +1,25 @@
+# Pinned original micro-ecc sources for the legacy/current interoperability
+# regression (scripts/test_legacy_interop.py).
+#
+# Revision: 541b3a78026420a3e369c4c9281c396b5e531113 (immutable git object).
+# The old implementation is never vendored or modified in place: the driver
+# exports these whitelisted paths from the git object (default) or reads them
+# from a validated offline --legacy-dir, and verifies every digest before and
+# after compiling.
+#
+# Whitelist matches scripts/bench_qemu.py's SOURCE_WHITELIST: exactly the
+# root-level sources needed to compile uECC.c for a revision.
+#
+# Format: <sha256>  <relative-path>
+
+e9db3217c2e8aacb2e1930004a9236b7502d4f0d44fd5796f45e3923f61eaeba  uECC.c
+9d480aa6920155f68503064bebefb815a82aab318ab305efdcf04674d2a9cba7  uECC.h
+a8ff7957855e6520674cad4bcaf8f3e752d40f6c3f7501915c3504c777be1e7a  uECC_vli.h
+61bd255c0dca4c69dfc779cc5c1fe1cbff47039d4bb7f37578a88f63b7fca466  types.h
+9e9d8d6771731dce2e084a4469d0dd2e9ac6245c8773766198a83f82d24b6313  curve-specific.inc
+e0f036628b47fb7180bfaeb0903a41edbbcda8e1ef99098456eb3b1cdcb4531e  platform-specific.inc
+248a384adac2818cd5c913ab7b127e2702979081cb2cd3685578ca97f451953f  asm_arm.inc
+0e88a8691784dcde6ad283dd8c4e0ca99799d9826e3924f5d7a084c39c8b07f3  asm_arm_mult_square.inc
+da318a86761206601a7210eca9987803bf7f3bc24ac0549c2bb28f91a6e3b7b2  asm_arm_mult_square_umaal.inc
+bc29567dfe556f669c64fbb8ec1b352a0dfcb2ca00a1a5378ae2a8b7fb2b4749  asm_avr.inc
+5f6a0775622d011b88fa717d4b7d8e6f09798e749728460850afdbf681702d94  asm_avr_mult_square.inc
