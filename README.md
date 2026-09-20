@@ -270,6 +270,36 @@ For the OPT07-versus-OPT06 incremental results, proofs and resource trade-offs,
 see the [OPT07 report](docs/performance-opt07.md). Earlier rounds are retained in
 the historical appendix below; their range endpoints must not be combined.
 
+## Optimization status: paused (diminishing returns)
+
+The resource rounds OPT08 (`3753768`), OPT09 (`8ad3953`) and OPT10 (`c7e9e83`)
+on top of OPT07 are complete. As of OPT10, **further optimization in this
+direction has hit diminishing returns and is paused**. The remaining candidate
+pool was exhausted with prototype evidence: the stack frames of the windowed
+multiplication are at their algorithmic floor (4 field arrays plus compiler
+spill; two correct 3-array prototypes do not shrink the frame), dead-code
+guards add nothing (GCC IPA constant propagation already reclaims them),
+inline-strategy corrections were harvested in OPT09/OPT10, and every
+"share a hot leaf to save size" variant measurably blows the performance gate.
+
+Final OPT10 versus the original upstream `541b3a7` (QEMU virtual ticks,
+text from `arm-none-eabi-size`, stack from the firmware high-water):
+
+| Metric | Result |
+|---|---|
+| `uECC.o` text | M0-O2 14924 B (+11.8% vs upstream), M4-O2 14464 B (+13.3%), M0-O3 28892 B (+8.5%), **M4-O3 25380 B (−13.1%)**, M0-Os 10688 B (+15.8%), M4-Os 10404 B (+14.7%) |
+| Ticks (candidate/upstream) | **verify 0.845…0.949 (5–16% faster)**; secp256k1 private ops ≈0.91; secp256r1 ≈0.99…1.00; secp160r1/192r1 private ops 0.99…1.02 (O2), up to 1.07 (O3) |
+| Stack (O2, vs upstream) | verify +32…+64 B; private-key operations +208…+256 B (the radix-8 window table cost accepted in OPT07) |
+
+Round-by-round `uECC.o` text at M0-O2 (same toolchain): OPT07 16032 B →
+OPT08 −224 B → OPT09 −1108 B → OPT10 −104 B, with OPT10's remaining five
+directions (stack reclaim, verify path, mmod sharing, vli_set bypass/revert,
+copy merge) all falsified by prototypes. See the [OPT08](docs/resource-opt08.md),
+[OPT09](docs/resource-opt09.md) and [OPT10](docs/resource-opt10.md) reports for
+the paired matrices and the falsified-direction archives. Any future work
+should re-validate under a different toolchain (Clang/IAR/Keil) or on real
+silicon rather than continue squeezing GCC/ARM code generation.
+
 ## Building this repository
 
 The BSD 2-clause library supports secp160r1, secp192r1, secp224r1, secp256r1
