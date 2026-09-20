@@ -908,24 +908,48 @@ static void vli_select(uECC_word_t *out, const uECC_word_t *a,
     }
 }
 
-#if defined(__has_attribute)
-    #if __has_attribute(always_inline)
-        __attribute__((always_inline)) inline
-    #endif
-#elif defined(__GNUC__)
-    __attribute__((always_inline)) inline
+/* Select all three coordinates of a Jacobian point in one call: the same mask
+   and the same select expression as three vli_select calls, but with a single
+   value barrier and one loop, so the hot window loop issues one call per window
+   instead of three. Each coordinate is selected by its own indexed assignment
+   inside the loop body; nothing ever walks the member arrays with a combined
+   index, so no assumption about the padding between them is made. Keeping the
+   body out of line also keeps the mask's Boolean origin in the callee, as for
+   vli_select. At -O3 GCC additionally duplicates this short loop (two words per
+   iteration plus a residual copy) and that copy is larger than the three
+   inlined call sites it replaces, so the body is pinned to its -O2 shape; the
+   attribute is GCC-specific and a compiler without it keeps its own unroll
+   choice and the same results. */
+uECC_NOINLINE
+#if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER)
+__attribute__((optimize("O2")))
 #endif
 static void jacobian_select(JacobianPoint *out, const JacobianPoint *a,
                             const JacobianPoint *b, uECC_word_t use_b, uECC_Curve curve) {
-    vli_select(out->x, a->x, b->x, use_b, curve->num_words);
-    vli_select(out->y, a->y, b->y, use_b, curve->num_words);
-    vli_select(out->z, a->z, b->z, use_b, curve->num_words);
+    uECC_word_t mask = vli_value_barrier((uECC_word_t)0 - use_b);
+    wordcount_t i, nw = curve->num_words;
+    for (i = 0; i < nw; ++i) {
+        out->x[i] = (a->x[i] & ~mask) | (b->x[i] & mask);
+        out->y[i] = (a->y[i] & ~mask) | (b->y[i] & mask);
+        out->z[i] = (a->z[i] & ~mask) | (b->z[i] & mask);
+    }
 }
 
+/* Plain whole-point copy. The three coordinates were once three outlined
+   uECC_vli_set calls (three prologues and three loops per copy, on the table
+   build and the verify early-out); one loop over the point's three arrays
+   copies the same words with no mask involved. */
+uECC_NOINLINE
+#if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER)
+__attribute__((optimize("O2")))
+#endif
 static void jacobian_copy(JacobianPoint *out, const JacobianPoint *p, uECC_Curve curve) {
-    uECC_vli_set(out->x, p->x, curve->num_words);
-    uECC_vli_set(out->y, p->y, curve->num_words);
-    uECC_vli_set(out->z, p->z, curve->num_words);
+    wordcount_t i, nw = curve->num_words;
+    for (i = 0; i < nw; ++i) {
+        out->x[i] = p->x[i];
+        out->y[i] = p->y[i];
+        out->z[i] = p->z[i];
+    }
 }
 
 static void jacobian_clear(JacobianPoint *p, uECC_Curve curve) {
