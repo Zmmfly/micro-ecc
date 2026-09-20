@@ -869,6 +869,13 @@ static void vli_select(uECC_word_t *out, const uECC_word_t *a,
     }
 }
 
+#if defined(__has_attribute)
+    #if __has_attribute(always_inline)
+        __attribute__((always_inline)) inline
+    #endif
+#elif defined(__GNUC__)
+    __attribute__((always_inline)) inline
+#endif
 static void jacobian_select(JacobianPoint *out, const JacobianPoint *a,
                             const JacobianPoint *b, uECC_word_t use_b, uECC_Curve curve) {
     vli_select(out->x, a->x, b->x, use_b, curve->num_words);
@@ -1230,19 +1237,19 @@ static void jacobian_add_window3(JacobianPoint *p, const JacobianPoint *table,
     uECC_vli_modMult_fast(p->x, p->x, d, curve);
     uECC_vli_modMult_fast(d, d, b, curve);
     uECC_vli_modMult_fast(p->y, p->y, d, curve);
-    /* 4. b = U2 = X2*Z1^2 (selected Z2 now dead; Z1^2 dead after this). */
+    /* 4+5. d = Z1^2 (backup; d died with Z2^3 above), then ONE loop selects
+       X2 into b and Y2 into a over the same public addresses with the same
+       secret index. U2 = X2*Z1^2 uses the backup; the masked negation then
+       turns a into +/-Y2 for S2 = +/-Y2*Z1^3 below. */
+    uECC_vli_set(d, a, nw);                              /* d = Z1^2 backup */
     uECC_vli_set(b, table[0].x, nw);
-    for (t = 1; t < count; ++t) {
-        vli_select(b, b, table[t].x, vli_equal_flag((uECC_word_t)t, index), nw);
-    }
-    uECC_vli_modMult_fast(b, b, a, curve);
-    /* 5. a = +/-Y2*Z1^3 = S2. The selected Y2 lands in a; d holds -Y2 as the
-       masked negation, so the digit sign is applied by vli_select, never by a
-       branch. d is free here (Z2^3 consumed by S1 above). */
     uECC_vli_set(a, table[0].y, nw);
     for (t = 1; t < count; ++t) {
-        vli_select(a, a, table[t].y, vli_equal_flag((uECC_word_t)t, index), nw);
+        uECC_word_t eq = vli_equal_flag((uECC_word_t)t, index);
+        vli_select(b, b, table[t].x, eq, nw);
+        vli_select(a, a, table[t].y, eq, nw);
     }
+    uECC_vli_modMult_fast(b, b, d, curve);               /* b = U2; backup dead */
     uECC_vli_clear(d, nw);
     vli_modSub_field(d, d, a, curve);                    /* d = -Y2 */
     vli_select(a, a, d, neg_q, nw);                      /* a = neg_q ? -Y2 : Y2 */
@@ -1362,10 +1369,10 @@ static void EccPoint_mult_window3(uECC_word_t *result, const uECC_word_t *point,
                The selection is per coordinate into table[0] itself: table[t]
                for t >= 1 is not written, so every source stays valid. */
             for (t = 1; t < 4; ++t) {
-                uECC_word_t eq = vli_equal_flag((uECC_word_t)t, index);
-                vli_select(table[0].x, table[0].x, table[t].x, eq, nw);
-                vli_select(table[0].y, table[0].y, table[t].y, eq, nw);
-                vli_select(table[0].z, table[0].z, table[t].z, eq, nw);
+                /* Per-coordinate selects folded into the shared helper: the
+                   sources are never written, so every one stays valid. */
+                jacobian_select(&table[0], &table[0], &table[t],
+                                vli_equal_flag((uECC_word_t)t, index), curve);
             }
             uECC_vli_clear(table[1].x, nw);
             vli_modSub_field(table[1].x, table[1].x, table[0].y, curve);
