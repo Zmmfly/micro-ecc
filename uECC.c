@@ -281,7 +281,34 @@ uECC_VLI_API bitcount_t uECC_vli_numBits(const uECC_word_t *vli, const wordcount
 }
 
 /* Sets dest = src. */
+/* Outlining hint for helpers that the optimizer would otherwise clone into
+   every caller. The word-copy/compare leaves just below are short loops over
+   num_words: at -O2/-O3 each call site receives its own copy of the loop
+   (uECC_vli_set alone is expanded at ~25 places) although the calls themselves
+   are rare, and those copies dominated the verification ladder's frame. One
+   out-of-line copy measured smaller in every cortex-m0/m4 x -O2/-O3/-Os
+   configuration tried, and unchanged at -Os, where GCC already keeps them out
+   of line. The scratch-heavy point helpers further down use the same hint for
+   the same reason. This is an optimization hint only; a compiler without the
+   attribute keeps the same math and the same results. */
+#if defined(__has_attribute)
+    #if __has_attribute(noclone)
+        #define uECC_NOINLINE __attribute__((noinline, noclone))
+    #elif __has_attribute(noinline)
+        #define uECC_NOINLINE __attribute__((noinline))
+    #else
+        #define uECC_NOINLINE
+    #endif
+#elif defined(__GNUC__)
+    #define uECC_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+    #define uECC_NOINLINE __declspec(noinline)
+#else
+    #define uECC_NOINLINE
+#endif
+
 #if !asm_set
+uECC_NOINLINE
 uECC_VLI_API void uECC_vli_set(uECC_word_t *dest, const uECC_word_t *src, wordcount_t num_words) {
     wordcount_t i;
     for (i = 0; i < num_words; ++i) {
@@ -856,6 +883,18 @@ typedef struct {
 } JacobianPoint;
 
 /* Select b when use_b is 1, otherwise a. No scalar-indexed memory access. */
+#if defined(__has_attribute)
+    #if __has_attribute(noclone)
+        __attribute__((noinline, noclone))
+    #elif __has_attribute(noinline)
+        __attribute__((noinline))
+    #endif
+#elif defined(__GNUC__)
+    __attribute__((noinline))
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+/* Select b when use_b is 1, otherwise a. No scalar-indexed memory access. */
 static void vli_select(uECC_word_t *out, const uECC_word_t *a,
                        const uECC_word_t *b, uECC_word_t use_b, wordcount_t nw) {
     /* The value barrier is an opaque compiler boundary around the mask; the
@@ -895,6 +934,7 @@ static void jacobian_clear(JacobianPoint *p, uECC_Curve curve) {
     uECC_vli_clear(p->z, curve->num_words);
 }
 
+uECC_NOINLINE
 static void jacobian_from_affine(JacobianPoint *out, const uECC_word_t *point,
                                  const uECC_word_t *initial_Z, uECC_Curve curve) {
     wordcount_t i, nw = curve->num_words;
@@ -974,7 +1014,15 @@ typedef enum {
    Public mode also supports out == p: the equal-point case is taken before any
    out coordinate is written, and each p coordinate is consumed before it is
    overwritten. Full and bounded modes still require out != p. */
-uECC_NOINLINE
+#if defined(__has_attribute)
+    #if __has_attribute(noinline)
+        __attribute__((noinline))
+    #endif
+#elif defined(__GNUC__)
+    __attribute__((noinline))
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
 static void jacobian_add_mixed_core(JacobianPoint *out, const JacobianPoint *p,
                                     const uECC_word_t *qx, const uECC_word_t *qy,
                                     const JacobianPoint *qj, MixedPolicy policy,
@@ -1617,27 +1665,38 @@ int uECC_compute_public_key(const uint8_t *private_key, uint8_t *public_key, uEC
 /* -------- ECDSA code -------- */
 
 /* RFC 6979 bits2int: take the leftmost qlen bits, without reducing modulo n.
-   Nonces must be rejected, not silently reduced, when they are >= n. */
+   Nonces must be rejected, not silently reduced, when they are >= n.
+   little_endian is a build constant at every call site: bits2int and
+   uECC_sign_with_k pass uECC_VLI_NATIVE_LITTLE_ENDIAN itself and
+   uECC_sign_deterministic passes 0 for the RFC-mandated big-endian candidate T.
+   Its little-endian arms therefore have no caller when that macro is 0 and are
+   compiled out; the selector stays in the interface either way. */
 static void bits2int_raw(uECC_word_t *native, const uint8_t *bits,
                          unsigned bits_size, uECC_Curve curve, int little_endian) {
     unsigned num_n_bytes = BITS_TO_BYTES(curve->num_n_bits);
     wordcount_t num_n_words = BITS_TO_WORDS(curve->num_n_bits);
+#if uECC_VLI_NATIVE_LITTLE_ENDIAN
     unsigned i;
+#endif
     int shift;
     uECC_word_t carry = 0;
     wordcount_t word;
     uECC_vli_clear(native, num_n_words);
     if (bits_size > num_n_bytes) {
         if (little_endian) {
+#if uECC_VLI_NATIVE_LITTLE_ENDIAN
             bits += bits_size - num_n_bytes;
+#endif
         }
         bits_size = num_n_bytes;
     }
     if (little_endian) {
+#if uECC_VLI_NATIVE_LITTLE_ENDIAN
         for (i = 0; i < bits_size; ++i) {
             native[i / uECC_WORD_SIZE] |=
                 (uECC_word_t)bits[i] << (8 * (i % uECC_WORD_SIZE));
         }
+#endif
     } else {
         uECC_vli_bytesToNative(native, bits, bits_size);
     }
@@ -1770,6 +1829,7 @@ int uECC_sign(const uint8_t *private_key,
 
 /* Compute an HMAC using K as a key (as in RFC 6979). Note that K is always
    the same size as the hash result size. */
+uECC_NOINLINE
 static void HMAC_init(const uECC_HashContext *hash_context, const uint8_t *K) {
     uint8_t *pad = hash_context->tmp + 2 * hash_context->result_size;
     unsigned i;
@@ -1807,10 +1867,22 @@ static void HMAC_finish(const uECC_HashContext *hash_context,
 }
 
 /* V = HMAC_K(V) */
+uECC_NOINLINE
 static void update_V(const uECC_HashContext *hash_context, uint8_t *K, uint8_t *V) {
     HMAC_init(hash_context, K);
     HMAC_update(hash_context, V, hash_context->result_size);
     HMAC_finish(hash_context, K, V);
+}
+
+static void hmac_seed_V(const uECC_HashContext *hash_context, uint8_t *K, uint8_t *V,
+                        const uint8_t *x, const uint8_t *h, unsigned rolen, uint8_t byte) {
+    HMAC_init(hash_context, K);
+    V[hash_context->result_size] = byte;
+    HMAC_update(hash_context, V, hash_context->result_size + 1);
+    HMAC_update(hash_context, x, rolen);
+    HMAC_update(hash_context, h, rolen);
+    HMAC_finish(hash_context, K, K);
+    update_V(hash_context, K, V);
 }
 
 /* RFC 6979 section 3.2. HMAC input octets and candidate T are always
@@ -1849,21 +1921,8 @@ int uECC_sign_deterministic(const uint8_t *private_key,
         K[i] = 0;
     }
 
-    HMAC_init(hash_context, K);
-    V[hash_context->result_size] = 0x00;
-    HMAC_update(hash_context, V, hash_context->result_size + 1);
-    HMAC_update(hash_context, x, rolen);
-    HMAC_update(hash_context, h, rolen);
-    HMAC_finish(hash_context, K, K);
-    update_V(hash_context, K, V);
-
-    HMAC_init(hash_context, K);
-    V[hash_context->result_size] = 0x01;
-    HMAC_update(hash_context, V, hash_context->result_size + 1);
-    HMAC_update(hash_context, x, rolen);
-    HMAC_update(hash_context, h, rolen);
-    HMAC_finish(hash_context, K, K);
-    update_V(hash_context, K, V);
+    hmac_seed_V(hash_context, K, V, x, h, rolen, 0x00);
+    hmac_seed_V(hash_context, K, V, x, h, rolen, 0x01);
 
     for (tries = 0; tries < uECC_RNG_MAX_TRIES; ++tries) {
         filled = 0;
