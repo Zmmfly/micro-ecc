@@ -28,6 +28,24 @@ Reuse of the trusted runner
 firmware discovery, build command construction and semihosting record parsing
 are reused unchanged.  That keeps the fixture/correctness contract identical to
 the frozen performance measurements without duplicating it here.
+
+Comparison matrix
+-----------------
+``--revisions`` is a comma list: the first revision is the baseline and every
+other one is compared against it.  ``compat`` = 4d2f412 and ``opt10`` = 93ff395
+are pinned by name; ``worktree`` is the working tree, and any other revision the
+frozen runner can resolve (e.g. a raw SHA) is accepted too.  A fixed commit is
+the production baseline; a worktree export records its git HEAD and dirty source
+list so the identity of the measured source is never guessed.
+
+``--curve-config`` selects which curves are compiled into the library: ``all``
+(the default, what every previously recorded cell used) leaves the library
+default in place, while ``single`` turns the other four curves off for the cell
+being measured.  The effective macros are captured from the compiler for every
+cell and stored in ``results.json``; a cell whose real curve set contradicts its
+recorded ``curve_config`` fails the run.  Instruction counts are dynamic guest
+windows, not ticks and not cycles, and the ARMv7-M ``IT`` counting caveat of the
+calibration section applies.
 """
 
 import argparse
@@ -53,14 +71,48 @@ QEMU = "qemu-system-arm"
 REVISIONS = {
     "original": "541b3a78026420a3e369c4c9281c396b5e531113",
     "opt03": "674b800a29cd58c8b12301276f716e50346fb9c1",
+    # OPT11 comparison revisions, pinned to fixed commits.  "compat" is the
+    # compatibility-fix baseline (the commit bench_qemu.py also exposes as its
+    # "current" alias); "opt10" is 93ff395, the OPT10 revision.  "worktree"
+    # reads the working tree and its export records the git HEAD plus the dirty
+    # source list, so it is never mistaken for a pinned commit.  Any other
+    # revision token is resolved by the frozen runner's own resolver (see
+    # resolve_revision_tokens), so no second, drifting list is kept here.
+    "compat": "4d2f412db6aecf1dd23adfa45458e5f0b4432a56",
+    "opt10": "93ff39534fc5dcf994439ef160781d86cc142293",
+    "worktree": "worktree",
 }
+
+#: Revision spellings kept exactly as published in the historical report, so
+#: that --report-only still re-renders docs/instruction-comparison.md
+#: byte-for-byte.  Every other revision is labelled by its own name.
+REVISION_SHORT = {"opt03": "OPT03"}
+
+#: The pair of the published historical report.  The generated report uses it
+#: only where its wording is a qualitative statement about those two specific
+#: revisions; every other sentence is derived from the current matrix.
+LEGACY_PAIR = ("original", "opt03")
 
 PROFILES = {
     # profile name -> (compiler -O flag, uECC_OPTIMIZATION_LEVEL)
     "O2-lib2": ("O2", 2),
     "O3-lib2": ("O3", 2),
     "O3-lib4": ("O3", 4),
+    "Os-lib2": ("Os", 2),
 }
+
+#: Curve-compilation configurations, same semantics as scripts/bench_qemu.py:
+#: "all" compiles every supported curve (the library default, and what every
+#: previously recorded cell used); "single" compiles only the curve measured in
+#: that cell.  The mode is part of the recorded configuration identity, so a
+#: single-curve cell is never described as an all-curve build.
+CURVE_CONFIGS = ("all", "single")
+
+#: The frozen runner's full curve set, in its order (used for --curves all and
+#: for the single-curve -DuECC_SUPPORTS_* overrides).
+ALL_CURVES = ("secp160r1", "secp192r1", "secp224r1", "secp256r1", "secp256k1")
+
+DEFAULT_BOARDS = ("microbit", "mps2-an386")
 
 # Marker tag order is exactly bench_ops[] in bench/qemu/bench.c.  The script
 # asserts the observed window sequence against this mapping.
@@ -103,6 +155,70 @@ SELFTEST_TAGS_M4 = SELFTEST_TAGS_BASE + ["cal_cond"]
 
 def selftest_tags(board):
     return list(SELFTEST_TAGS_M4 if board == "mps2-an386" else SELFTEST_TAGS_BASE)
+
+
+def expand_curves(text):
+    """Curve list of a ``--curves`` value: ``all`` or a comma list.
+
+    ``all`` expands to the frozen runner's set and order, so both tools always
+    measure the same curves under the same name.
+    """
+    curves = [c.strip() for c in text.split(",") if c.strip()]
+    if curves == ["all"]:
+        return list(ALL_CURVES)
+    for c in curves:
+        if c not in ALL_CURVES:
+            raise SystemExit("unknown curve %r" % c)
+    return curves
+
+
+def curve_config_defines(curve_config, curve):
+    """Runner-owned -D flags for one cell's curve-compilation mode.
+
+    ``all`` adds nothing, so the library keeps its own default (every supported
+    curve compiled in) exactly as before this option existed.  ``single`` turns
+    every other curve off, matching ``scripts/bench_qemu.py --curve-config
+    single``; the effective result is verified from the compiler itself and is
+    recorded per cell, not inferred from the command line.
+    """
+    if curve_config == "all":
+        return []
+    return ["-DuECC_SUPPORTS_%s=%d" % (name, 1 if name == curve else 0)
+            for name in ALL_CURVES]
+
+
+def resolve_revision_tokens(revisions, bench_qemu):
+    """Map every requested revision name to the token the runner exports.
+
+    Pinned names come from REVISIONS.  Anything else is resolved through the
+    frozen runner's own resolver, which knows its aliases (including
+    "worktree") and verifies raw SHAs and refnames with git before anything is
+    built.
+    """
+    tokens = {}
+    for name in revisions:
+        if name in REVISIONS:
+            tokens[name] = REVISIONS[name]
+            continue
+        kind, rev = bench_qemu.resolve_revision(name)
+        tokens[name] = "worktree" if kind == "worktree" else rev
+    return tokens
+
+
+def revision_short(name):
+    """Short inline label of a revision (published spellings preserved)."""
+    return REVISION_SHORT.get(name, name)
+
+
+def revision_label(name, token):
+    """Label of a revision together with the commit it was exported from."""
+    short = revision_short(name)
+    if token == "worktree":
+        return short if short == "worktree" else "%s worktree" % short
+    pin = token[:7]
+    if short == pin or (token.startswith(name) and len(name) >= 7):
+        return short
+    return "%s %s" % (short, pin)
 
 
 def log(msg):
@@ -604,12 +720,14 @@ def filter_contract_problems(problems, edge_op=EDGE_OP):
 
 
 def run_cell(args, bench_qemu, fw_spec, so, src_root, out_root, board, curve,
-             profile, revision, results):
+             profile, revision, rev_tokens, results):
     opt, lib = PROFILES[profile]
-    token = REVISIONS[revision]
+    token = rev_tokens[revision]
     out_dir = out_root / "cells" / board / curve / profile / revision
     out_dir.mkdir(parents=True, exist_ok=True)
+    variant = "%s-lib%d-%s" % (opt, lib, args.curve_config)
     variant_defines = ["-DuECC_OPTIMIZATION_LEVEL=%d" % lib]
+    variant_defines += curve_config_defines(args.curve_config, curve)
     artifact = bench_qemu.build_one(
         revision=revision, board=board, curve=curve, opt=opt,
         src_dir=src_root / token, out_dir=out_dir, firmware=fw_spec,
@@ -620,9 +738,16 @@ def run_cell(args, bench_qemu, fw_spec, so, src_root, out_root, board, curve,
     markers = [(syms["bench_icwin_begin_%d" % i], syms["bench_icwin_end_%d" % i])
                for i in range(len(OP_NAMES))]
 
+    # The effective macros come from the compiler preprocessor run by the
+    # frozen runner (`-dM -E` on uECC.c), never from the command line, so the
+    # recorded configuration identity is what was actually compiled.
+    cell_config = dict(artifact.sizes.get("config") or {})
+
     cell = {
         "board": board, "curve": curve, "profile": profile, "revision": revision,
         "commit": token, "opt": opt, "library_opt": lib,
+        "curve_config": args.curve_config, "variant": variant,
+        "config": cell_config,
         "elf": str(artifact.elf), "elf_sha256": sha256_file(artifact.elf),
         "wrapper_instructions": wrapper_instructions(artifact.elf),
         "markers": [{"op": OP_NAMES[i],
@@ -720,7 +845,14 @@ def run_cell(args, bench_qemu, fw_spec, so, src_root, out_root, board, curve,
 
 
 def aggregate(results):
-    """Pair original vs opt03 per cell, gated on valid data.
+    """Pair the baseline revision against every other revision, gated on data.
+
+    The baseline is the first revision of the matrix and every remaining
+    revision is compared against it, so a matrix with more than two revisions
+    produces one row set per candidate.  The historical row field names
+    (``original_*``/``opt03_*``) are kept as the base/candidate slots for
+    consumers that already read them, and every row additionally carries
+    ``base_revision``/``candidate_revision`` so the pairing is never ambiguous.
 
     A row yields a median and a ratio only when *both* cells are complete and
     every one of their repeats is valid and self-consistent. A cell with an
@@ -730,6 +862,9 @@ def aggregate(results):
     """
     m = results["matrix"]
     expected_per_op = int(m["repeat"]) * int(m["iterations"])
+    revisions = list(m["revisions"])
+    base_rev = revisions[0]
+    candidate_revs = revisions[1:]
 
     for cell in results["cells"]:
         # Validity is derived from the recorded problems themselves, never from a
@@ -750,13 +885,17 @@ def aggregate(results):
         index[(cell["board"], cell["curve"], cell["profile"], cell["revision"])] = cell
 
     rows = []
-    for (board, curve, profile, rev) in list(index):
-        if rev != "original":
-            continue
-        orig = index[(board, curve, profile, "original")]
-        opt = index.get((board, curve, profile, "opt03"))
+    config_reasons = {}
+    for key, reason in config_cell_problems(results):
+        config_reasons.setdefault(key, []).append(reason)
+    comparisons = [(cell, rev, index.get((cell["board"], cell["curve"],
+                                          cell["profile"], rev)))
+                   for cell in results["cells"] if cell["revision"] == base_rev
+                   for rev in candidate_revs]
+    for orig, cand_rev, opt in comparisons:
         if opt is None:
             continue
+        board, curve, profile = orig["board"], orig["curve"], orig["profile"]
         for name in OP_NAMES:
             correctness_only = name not in PERF_OPS
             gate = []
@@ -767,23 +906,31 @@ def aggregate(results):
                 # kept and reported as a diagnostic.
                 gate.append("correctness-only operation: no performance ratio")
             if not orig["valid"]:
-                gate.append("original cell has a missing/invalid repeat")
+                gate.append("%s cell has a missing/invalid repeat" % base_rev)
             if not opt["valid"]:
-                gate.append("opt03 cell has a missing/invalid repeat")
+                gate.append("%s cell has a missing/invalid repeat" % cand_rev)
             o = orig["per_op_samples"][name]
             n = opt["per_op_samples"][name]
             if len(o) != expected_per_op:
-                gate.append("original has %d samples, expected %d"
-                            % (len(o), expected_per_op))
+                gate.append("%s has %d samples, expected %d"
+                            % (base_rev, len(o), expected_per_op))
             if len(n) != expected_per_op:
-                gate.append("opt03 has %d samples, expected %d"
-                            % (len(n), expected_per_op))
+                gate.append("%s has %d samples, expected %d"
+                            % (cand_rev, len(n), expected_per_op))
             if o and len(set(o)) > 1:
-                gate.append("original samples are not consistent across repeats")
+                gate.append("%s samples are not consistent across repeats" % base_rev)
             if n and len(set(n)) > 1:
-                gate.append("opt03 samples are not consistent across repeats")
+                gate.append("%s samples are not consistent across repeats" % cand_rev)
+            # A cell whose configuration cannot be verified must not publish a
+            # ratio, whichever side of the comparison it is on.
+            for rev_name, side in ((base_rev, orig), (cand_rev, opt)):
+                for reason in config_reasons.get(
+                        cell_key(side["board"], side["curve"], side["profile"],
+                                 side["revision"]), []):
+                    gate.append("%s: configuration error: %s" % (rev_name, reason))
             row = {
                 "board": board, "curve": curve, "profile": profile, "op": name,
+                "base_revision": base_rev, "candidate_revision": cand_rev,
                 "original_samples": o, "opt03_samples": n,
                 "original_median": statistics.median(o) if o else None,
                 "opt03_median": statistics.median(n) if n else None,
@@ -803,6 +950,125 @@ def aggregate(results):
     return rows
 
 
+def config_identity(cell):
+    """Recorded effective configuration of one cell, or None without a capture.
+
+    The values come from the compiler preprocessor run by the frozen runner on
+    the cell's own ``uECC.c`` compile line, so they describe what was compiled
+    rather than what the command line intended.  ``None`` means no capture is
+    recorded at all (an old results file, or a failed one); it is never guessed.
+    """
+    cfg = cell.get("config")
+    if not cfg:
+        return None
+    macros = cfg.get("macros") or {}
+    return {
+        "curve_config": cell.get("curve_config") or "all",
+        "curves": list(cfg.get("curves_compiled_in") or []),
+        "error": cfg.get("error"),
+        "lockstep": tuple((name, macros.get(name)) for name in (
+            "uECC_OPTIMIZATION_LEVEL", "uECC_WORD_SIZE", "uECC_MAX_WORDS",
+            "uECC_MAX_WORDS_IN_CURVE", "uECC_SQUARE_FUNC", "uECC_ENABLE_VLI_API",
+            "uECC_VLI_NATIVE_LITTLE_ENDIAN")),
+    }
+
+
+def config_cell_problems(results):
+    """[(cell key, reason), ...] for every cell whose configuration is broken.
+
+    A cell that declares its configuration - a ``curve_config`` in the matrix, or
+    a ``curve_config``/``variant`` on the cell - must also carry the effective
+    macro capture that proves it.  A missing, failed or contradicting capture is
+    a configuration error, so the cell cannot be published.  Only a results file
+    written before the option existed (no such marker anywhere) may report its
+    cells as unknown; those are never retro-actively called wrong.
+    """
+    declared = results["matrix"].get("curve_config") is not None
+    problems = []
+    for cell in results["cells"]:
+        key = cell_key(cell["board"], cell["curve"], cell["profile"],
+                       cell["revision"])
+        identity = config_identity(cell)
+        if identity is None:
+            if declared or cell.get("curve_config") is not None \
+                    or cell.get("variant") is not None:
+                problems.append((key, "declares a curve configuration but has "
+                                      "no recorded macro capture"))
+            continue
+        if identity["error"]:
+            problems.append((key, "effective macro capture failed: %s"
+                             % identity["error"]))
+            continue
+        if identity["curve_config"] == "single":
+            if identity["curves"] != [cell["curve"]]:
+                problems.append((key, "curve_config=single but curves compiled "
+                                      "in = %r (expected [%r]; a single-curve "
+                                      "cell must never be an all-curve build)"
+                                 % (identity["curves"], [cell["curve"]])))
+        elif identity["curves"] != sorted(ALL_CURVES):
+            problems.append((key, "curve_config=all but curves compiled in = %r "
+                                  "(expected the frozen five-curve set)"
+                             % (identity["curves"],)))
+    return problems
+
+
+def config_identity_problems(results):
+    """The same problems as display strings, for the report and the gates."""
+    return ["%s: %s" % (key, reason)
+            for key, reason in config_cell_problems(results)]
+
+
+def cell_set_problems(results):
+    """Missing, duplicated and unexpected cells against the matrix product.
+
+    The gates only see the cells that are present, and ``aggregate`` skips a
+    comparison whose candidate cell is absent, so a whole cell removed from the
+    results file would otherwise look like a comparison that was never
+    requested.  The expected set is the full cartesian product of
+    boards x curves x profiles x revisions, so a shortcut comparison that
+    silently lost a cell can never pass.
+    """
+    m = results["matrix"]
+    expected = [(board, curve, profile, revision)
+                for board in m["boards"] for curve in m["curves"]
+                for profile in m["profiles"] for revision in m["revisions"]]
+    seen = {}
+    for cell in results["cells"]:
+        key = (cell["board"], cell["curve"], cell["profile"], cell["revision"])
+        seen[key] = seen.get(key, 0) + 1
+    problems = []
+    for key in sorted(seen):
+        if seen[key] > 1:
+            problems.append("%s: duplicated cell (%d entries)"
+                            % (cell_key(*key), seen[key]))
+    for key in expected:
+        if key not in seen:
+            problems.append("%s: cell is missing from a matrix that requests it"
+                            % cell_key(*key))
+    known = set(expected)
+    for key in sorted(seen):
+        if key not in known:
+            problems.append("%s: cell is not part of the recorded matrix"
+                            % cell_key(*key))
+    return problems
+
+
+def validate_axis(name, items):
+    """Reject an empty or duplicated matrix axis before anything is built.
+
+    An empty list would build no cells at all, and a repeated entry would build
+    the same cell twice; either way a matrix-shaped run could "succeed" while
+    covering less than it claims.
+    """
+    if not items:
+        raise SystemExit("setup error: --%s must name at least one entry" % name)
+    repeated = sorted({item for item in items if items.count(item) > 1})
+    if repeated:
+        raise SystemExit("setup error: --%s repeats %s; each entry must be "
+                         "unique" % (name, ", ".join(repeated)))
+    return items
+
+
 def rel(path):
     """Display a path relative to the repository root when it is inside it."""
     p = Path(str(path))
@@ -813,27 +1079,60 @@ def rel(path):
 
 
 def write_report(path, results, summary, argv):
-    """Write docs/instruction-comparison.md from the actual run results.
+    """Write the markdown report for this matrix.
 
     Accepts results.json produced by any version of this tool: fields that only
     exist in newer files (per-run ``problems``, the two-element
-    ``wrapper_instructions`` values, gating self-checks) or only in older ones
-    are handled explicitly so the offline regeneration path keeps working.
+    ``wrapper_instructions`` values, gating self-checks, the recorded compile
+    configuration) or only in older ones are handled explicitly so the offline
+    regeneration path keeps working.  The published historical document is still
+    reproduced byte-for-byte from its recorded results file: every sentence that
+    only makes sense for one specific revision pair, for an all-curve matrix or
+    for two revisions and two boards is emitted only when the recorded matrix
+    still is that case.
     """
     m = results["matrix"]
+    tokens = results.get("revisions") or {}
+    revisions = list(m["revisions"])
+    base_rev = revisions[0]
+    candidate_revs = revisions[1:]
+    cand_rev = candidate_revs[0] if candidate_revs else None
+    base_label = revision_label(base_rev, tokens.get(base_rev, ""))
+    cand_label = (revision_label(cand_rev, tokens.get(cand_rev, ""))
+                  if cand_rev else "(no candidate revision)")
+    base_short = revision_short(base_rev)
+    cand_short = revision_short(cand_rev) if cand_rev else "candidate"
+    curve_config = m.get("curve_config") or "all"
     lines = []
     add = lines.append
 
-    add("# Guest-instruction comparison: original 541b3a7 vs OPT03 674b800")
+    add("# Guest-instruction comparison: %s vs %s" % (base_label, cand_label))
     add("")
     add("Status: measurement report produced by "
         "`scripts/bench_qemu_instructions.py`; every number below was built and "
         "run fresh in the generating invocation. No previously published table "
         "was reused as data.")
     add("")
-    add("Reproduce: `python3 scripts/bench_qemu_instructions.py --curves all "
-        "--profiles O2-lib2,O3-lib2,O3-lib4 --revisions original,opt03 "
-        "--write-doc docs/instruction-comparison.md`")
+    # The written command is derived from the recorded matrix, so a single-curve
+    # run can never advertise itself with an all-curve command line.
+    rep_flags = []
+    if list(m["boards"]) != list(DEFAULT_BOARDS):
+        rep_flags.append("--boards %s" % ",".join(m["boards"]))
+    rep_flags.append("--curves %s" % ("all" if list(m["curves"]) == list(ALL_CURVES)
+                                      else ",".join(m["curves"])))
+    if curve_config != "all":
+        rep_flags.append("--curve-config %s" % curve_config)
+    rep_flags.append("--profiles %s" % ",".join(m["profiles"]))
+    rep_flags.append("--revisions %s" % ",".join(revisions))
+    if int(m["iterations"]) != 3:
+        rep_flags.append("--iterations %s" % m["iterations"])
+    if int(m["repeat"]) != 3:
+        rep_flags.append("--repeat %s" % m["repeat"])
+    if results.get("out_root"):
+        rep_flags.append("--out %s" % rel(results["out_root"]))
+    doc_path = results.get("report_doc") or "docs/instruction-comparison.md"
+    add("Reproduce: `python3 scripts/bench_qemu_instructions.py %s "
+        "--write-doc %s`" % (" ".join(rep_flags), doc_path))
     add("")
 
     add("## 1. What the number is")
@@ -889,7 +1188,10 @@ def write_report(path, results, summary, argv):
         "are located by their unique `nm` symbol per operation, not by call "
         "order, and the observed window sequence is additionally asserted "
         "against the deterministic (op x iteration) schedule.")
-    add("5. Window rule, identical for both revisions and both boards:")
+    pair_scope = ("both revisions and both boards"
+                  if len(revisions) == 2 and len(m["boards"]) == 2
+                  else "every revision and every board in this matrix")
+    add("5. Window rule, identical for %s:" % pair_scope)
     add("")
     add("   ```")
     add("   window = T(end_<tag>) - T(begin_<tag>) - 1")
@@ -972,9 +1274,11 @@ def write_report(path, results, summary, argv):
         "instruction slots whose counter ran along the executed translation-block "
         "path\". For branch-based control flow this equals the executed path; for "
         "ARMv7-M code it can additionally include instructions inside an `IT` "
-        "region whose condition was false. Both revisions are counted under the "
+        "region whose condition was false. %s counted under the "
         "identical rule, so the comparison stays like-for-like, but the absolute "
-        "values must not be read as executed-instruction counts or as cycles.")
+        "values must not be read as executed-instruction counts or as cycles."
+        % ("Both revisions are" if len(revisions) == 2
+           else "Every revision in this matrix is"))
     add("")
     add("Cortex-M0 is Thumb-1, which has no `IT` instruction at all, so no "
         "Cortex-M0 window can contain an IT-skipped slot and its counts are exact "
@@ -1026,13 +1330,23 @@ def write_report(path, results, summary, argv):
 
     add("## 5. Reproducibility and consistency")
     add("")
-    add("- matrix: boards=%s curves=%s profiles=%s revisions=%s, "
+    curve_config = m.get("curve_config") or "all"
+    curve_note = ", curve_config=%s" % curve_config if curve_config != "all" else ""
+    add("- matrix: boards=%s curves=%s%s profiles=%s revisions=%s, "
         "iterations=%s, independent repeats per cell=%s"
-        % (",".join(m["boards"]), ",".join(m["curves"]), ",".join(m["profiles"]),
-           ",".join(m["revisions"]), m["iterations"], m["repeat"]))
+        % (",".join(m["boards"]), ",".join(m["curves"]), curve_note,
+           ",".join(m["profiles"]), ",".join(m["revisions"]),
+           m["iterations"], m["repeat"]))
     n_cells = len(results["cells"])
     n_runs = sum(len(c["runs"]) for c in results["cells"])
     add("- cells: %d, QEMU processes: %d" % (n_cells, n_runs))
+    cell_problems = cell_set_problems(results)
+    if cell_problems:
+        add("- cell-set problems: %d (the matrix product expects %d cells)"
+            % (len(cell_problems), len(m["boards"]) * len(m["curves"])
+               * len(m["profiles"]) * len(m["revisions"])))
+        for problem in cell_problems:
+            add("  - %s" % problem)
     invalid = [r for c in results["cells"] for r in c["runs"] if r["problems"]]
     add("- runs rejected by the frozen firmware contract check: %d" % len(invalid))
     for c in results["cells"]:
@@ -1056,11 +1370,81 @@ def write_report(path, results, summary, argv):
         % (len(inconsistent), m["repeat"], m["iterations"]))
     add("- window records per run: %d (6 operations x %d iterations)"
         % (len(OP_NAMES) * m["iterations"], m["iterations"]))
+    if curve_config != "all":
+        add("- curve configuration: `%s` - each cell compiles only the curve it "
+            "measures; the other four curves are disabled with "
+            "`-DuECC_SUPPORTS_*=0`, so no cell of this report is an all-curve "
+            "build and none is reported as one." % curve_config)
+    identity_problems = config_identity_problems(results)
+    has_capture = any(cell.get("config") for cell in results["cells"])
+    fail_reasons = []
+    if has_capture or identity_problems:
+        fail_reasons.append("any cell's configuration is missing or contradicts "
+                            "its curve_config")
+    if cell_problems:
+        fail_reasons.append("any matrix cell is missing, duplicated or unexpected")
     add("")
     add("The run fails (non-zero exit) if any repeat violates the frozen "
         "contract, any cell is incomplete, any comparison row is gated, or any "
-        "control is not detected.")
+        "control is not detected%s."
+        % ("" if not fail_reasons else ", or " + ", or ".join(fail_reasons)))
     add("")
+
+    if has_capture or identity_problems:
+        if has_capture:
+            add("### Effective compile configuration (recorded macros)")
+            add("")
+            add("Each cell's `uECC.c` compile line is preprocessed by the frozen "
+                "runner with `-dM -E`, so the values below are the macros the "
+                "compiler actually saw, not a restatement of the command line. "
+                "`curves compiled in` is the set of `uECC_SUPPORTS_*` macros that "
+                "ended up non-zero.")
+            add("")
+            add("| curve_config | curves compiled in | uECC_OPTIMIZATION_LEVEL | "
+                "uECC_WORD_SIZE | uECC_MAX_WORDS | uECC_SQUARE_FUNC | "
+                "uECC_ENABLE_VLI_API | uECC_VLI_NATIVE_LITTLE_ENDIAN | cells |")
+            add("|---|---|---:|---:|---:|---:|---:|---:|---|")
+            grouped = {}
+            for cell in results["cells"]:
+                identity = config_identity(cell)
+                if identity is None:
+                    continue
+                key = (identity["curve_config"], tuple(identity["curves"]),
+                       identity["lockstep"], identity["error"])
+                grouped.setdefault(key, []).append(cell)
+            macro_keys = ["uECC_OPTIMIZATION_LEVEL", "uECC_WORD_SIZE",
+                          "uECC_MAX_WORDS", "uECC_SQUARE_FUNC",
+                          "uECC_ENABLE_VLI_API", "uECC_VLI_NATIVE_LITTLE_ENDIAN"]
+            for key in sorted(grouped, key=str):
+                group_config, curves, lockstep, error = key
+                cells_txt = str(len(grouped[key]))
+                if error:
+                    add("| %s | error | unknown | unknown | unknown | unknown | "
+                        "unknown | unknown | %s |" % (group_config, cells_txt))
+                    continue
+                macros = dict(lockstep)
+                add("| %s | %s | %s | %s | %s | %s | %s | %s | %s |"
+                    % (group_config, ", ".join(curves) or "-",
+                       *[macros.get(name) for name in macro_keys], cells_txt))
+        else:
+            add("### Configuration identity")
+            add("")
+            add("The matrix declares a curve configuration, but no cell carries "
+                "a recorded macro capture, so no effective configuration can "
+                "be shown.")
+        add("")
+        if identity_problems:
+            add("**Configuration identity problems (this run fails):**")
+            add("")
+            for problem in identity_problems:
+                add("- %s" % problem)
+        else:
+            add("Every recorded cell matches its `curve_config`: a `single` cell "
+                "compiles exactly the curve it measures, and an `all` cell "
+                "compiles the frozen five-curve set. A results file from before "
+                "the capture existed is reported as unknown, never relabelled.")
+        add("")
+
     add("### Environment and hashes")
     add("")
     for k, v in sorted(results["toolchain"].items()):
@@ -1092,6 +1476,12 @@ def write_report(path, results, summary, argv):
     add("")
     for rev, rec in sorted(results.get("sources", {}).items()):
         add("- %s = `%s`" % (rev, rec["commit"]))
+        if rec.get("kind") == "worktree" or rec.get("dirty") is not None:
+            add("  - origin: %s; git HEAD %s; dirty=%s"
+                % (rec.get("kind") or "unknown", rec.get("git_head") or "unknown",
+                   rec.get("dirty")))
+            for line in rec.get("dirty_sources") or []:
+                add("    - %s" % line)
         for name in sorted(rec["files"]):
             add("  - %s: `%s`" % (name, rec["files"][name]))
     add("")
@@ -1102,8 +1492,9 @@ def write_report(path, results, summary, argv):
         "included. The figures are **instruction counts of the wrapper symbol from "
         "`objdump -d`, excluding literal-pool `.word` data entries** (objdump prints "
         "those inside the symbol block but they are data, not executed "
-        "instructions). They are the same for both revisions in every measured "
-        "cell:")
+        "instructions). They are the same for %s in every measured cell:"
+        % ("both revisions" if len(revisions) == 2
+           else "every revision of this matrix"))
     add("")
     add("| board | op | wrapper instructions | pool `.word` excluded |")
     add("|---|---|---:|---:|")
@@ -1171,50 +1562,76 @@ def write_report(path, results, summary, argv):
                wo.get("wall_seconds"), wi.get("wall_seconds")))
         add("")
 
+    inconsistent_rows = [r for r in summary
+                         if r["op"] in PERF_OPS and r["ratio"] is not None
+                         and (r["original_consistent"] is False
+                              or r["opt03_consistent"] is False)]
     add("## 7. Results")
     add("")
     add("Median is over all samples of the cell (valid repeats x iterations). "
-        "All valid repeats were identical, so the median equals the single "
-        "observed value. `ratio = OPT03 / original`. A row whose data did not "
-        "pass the validity gate shows `not reported` with its reason instead of a "
-        "ratio.")
+        + ("All valid repeats were identical, so the median equals the single "
+           "observed value. " if not inconsistent_rows else
+           "Repeats that did not agree are marked inconsistent in the "
+           "`consistent` column, and the median pools every recorded sample. ")
+        + ("`ratio = <candidate> / %s` for the candidate named in each "
+           "sub-table. " % base_short if len(candidate_revs) > 1
+           else "`ratio = %s / %s`. " % (cand_short, base_short))
+        + "A row whose data did not pass the validity gate shows `not "
+          "reported` with its reason instead of a ratio.")
     add("")
+    candidates = candidate_revs or [None]
     for profile in m["profiles"]:
         add("### %s" % profile)
         add("")
-        add("| board | curve | op | original | OPT03 | ratio | delta | consistent |")
-        add("|---|---|---|---:|---:|---:|---:|---|")
-        for row in summary:
-            if row["profile"] != profile or row["op"] not in PERF_OPS:
-                continue
-            if row["ratio"] is None:
-                add("| %s | %s | %s | %s | %s | not reported | - | %s |"
-                    % (row["board"], row["curve"], row["op"],
-                       row["original_median"], row["opt03_median"],
-                       "; ".join(row["gate_reasons"]) or "no data"))
-                continue
-            add("| %s | %s | %s | %d | %d | %.3f | %+.1f%% | %s |"
-                % (row["board"], row["curve"], row["op"], row["original_median"],
-                   row["opt03_median"], row["ratio"], row["delta_pct"],
-                   "yes" if (row["original_consistent"] and row["opt03_consistent"])
-                   else "NO"))
+        for cand in candidates:
+            label = revision_short(cand) if cand else cand_short
+            if len(candidates) > 1:
+                # More than one candidate: every sub-table names its own
+                # candidate, so no candidate's numbers can be read as another's.
+                add("#### candidate %s" % revision_label(cand, tokens.get(cand, "")))
+                add("")
+            add("| board | curve | op | %s | %s | ratio | delta | consistent |"
+                % (base_short, label))
+            add("|---|---|---|---:|---:|---:|---:|---|")
+            for row in summary:
+                if row["profile"] != profile or row["op"] not in PERF_OPS:
+                    continue
+                if row["candidate_revision"] != cand:
+                    continue
+                if row["ratio"] is None:
+                    add("| %s | %s | %s | %s | %s | not reported | - | %s |"
+                        % (row["board"], row["curve"], row["op"],
+                           row["original_median"], row["opt03_median"],
+                           "; ".join(row["gate_reasons"]) or "no data"))
+                    continue
+                add("| %s | %s | %s | %d | %d | %.3f | %+.1f%% | %s |"
+                    % (row["board"], row["curve"], row["op"], row["original_median"],
+                       row["opt03_median"], row["ratio"], row["delta_pct"],
+                       "yes" if (row["original_consistent"] and row["opt03_consistent"])
+                       else "NO"))
+            add("")
+    for cand in candidates:
+        if len(candidates) > 1:
+            add("### Ratio range per board (candidate %s)"
+                % revision_label(cand, tokens.get(cand, "")))
+        else:
+            add("### Ratio range per board")
         add("")
-    add("### Ratio range per board")
-    add("")
-    add("| profile | op | M0 ratio range | M4 ratio range |")
-    add("|---|---|---|---|")
-    for profile in m["profiles"]:
-        for op in PERF_OPS:
-            rows = [r for r in summary
-                    if r["profile"] == profile and r["op"] == op
-                    and r["ratio"] is not None]
-            r0 = [r["ratio"] for r in rows if r["board"] == "microbit"]
-            r4 = [r["ratio"] for r in rows if r["board"] == "mps2-an386"]
-            if not r0 or not r4:
-                continue
-            add("| %s | %s | %.3f-%.3f | %.3f-%.3f |"
-                % (profile, op, min(r0), max(r0), min(r4), max(r4)))
-    add("")
+        add("| profile | op | M0 ratio range | M4 ratio range |")
+        add("|---|---|---|---|")
+        for profile in m["profiles"]:
+            for op in PERF_OPS:
+                rows = [r for r in summary
+                        if r["profile"] == profile and r["op"] == op
+                        and r["candidate_revision"] == cand
+                        and r["ratio"] is not None]
+                r0 = [r["ratio"] for r in rows if r["board"] == "microbit"]
+                r4 = [r["ratio"] for r in rows if r["board"] == "mps2-an386"]
+                if not r0 or not r4:
+                    continue
+                add("| %s | %s | %.3f-%.3f | %.3f-%.3f |"
+                    % (profile, op, min(r0), max(r0), min(r4), max(r4)))
+        add("")
     add("Cortex-M0 and Cortex-M4 ratios are shown side by side as measured; the "
         "difference between them is **not** attributed to the `IT` counting caveat "
         "(section 3), because the two builds also differ in instruction set, "
@@ -1281,10 +1698,17 @@ def write_report(path, results, summary, argv):
     add("- neither number is a real MCU cycle count, and the ratio of the two "
         "must not be read as an IPC or a clock-frequency estimate.")
     add("")
-    add("What the two agree on qualitatively is the direction: the OPT03 revision "
-        "executes more instructions and more virtual ticks for the same "
-        "operations, because the completeness fixes add work to the common path "
-        "(see `docs/performance-optimization.md`).")
+    if (base_rev, cand_rev) == LEGACY_PAIR:
+        add("What the two agree on qualitatively is the direction: the OPT03 revision "
+            "executes more instructions and more virtual ticks for the same "
+            "operations, because the completeness fixes add work to the common path "
+            "(see `docs/performance-optimization.md`).")
+    else:
+        add("The qualitative direction stated in the historical report above "
+            "belongs to the `original` vs `opt03` pair; for this matrix no such "
+            "sentence is derived here - read the ratios in section 7 instead. "
+            "The two units are not converted or compared anywhere in this "
+            "document.")
     add("")
 
     add("## 9. Limitations")
@@ -1534,9 +1958,15 @@ def evaluate_gates(results, summary):
                   if not rec.get("detected")]
     bad_selftest = [board for board, rec in results.get("selftest", {}).items()
                     if not rec.get("ok")]
+    # A recorded cell whose real compiled curve set contradicts its stated
+    # curve_config is a mislabelled configuration (e.g. a single-curve cell that
+    # actually built all five curves) and fails the run instead of being
+    # published under the wrong identity.
     return {"invalid_runs": invalid_runs, "short_cells": short_cells,
             "gated_rows": gated_rows, "undetected_controls": undetected,
-            "bad_selftest": bad_selftest}
+            "bad_selftest": bad_selftest,
+            "config_identity": config_identity_problems(results),
+            "cell_set": cell_set_problems(results)}
 
 
 def gates_failed(gates):
@@ -1552,6 +1982,7 @@ def run_offline_selfchecks(results, out_root):
     """
     import copy
     checks = {}
+    baseline_rev = results["matrix"]["revisions"][0]
     base = copy.deepcopy(results)
     for cell in base["cells"]:
         cell["runs"] = [dict(r) for r in cell["runs"]]
@@ -1567,7 +1998,7 @@ def run_offline_selfchecks(results, out_root):
         return summary, evaluate_gates(base, summary)
 
     # 1: a run with recorded problems must not feed a ratio.
-    cell = first_cell(lambda c: c["revision"] == "original")
+    cell = first_cell(lambda c: c["revision"] == baseline_rev)
     if cell is not None:
         cell["runs"][0]["problems"] = ["injected: synthetic failure"]
         summary, gates = recheck()
@@ -1586,7 +2017,7 @@ def run_offline_selfchecks(results, out_root):
     base = copy.deepcopy(results)
     for c in base["cells"]:
         c["runs"] = [dict(r) for r in c["runs"]]
-    cell = first_cell(lambda c: c["revision"] == "original")
+    cell = first_cell(lambda c: c["revision"] == baseline_rev)
     if cell is not None:
         cell["runs"] = cell["runs"][:-1]
         summary, gates = recheck()
@@ -1609,7 +2040,7 @@ def run_offline_selfchecks(results, out_root):
         c["runs"] = [dict(r) for r in c["runs"]]
     m = base["matrix"]
     enough_samples = int(m["repeat"]) * int(m["iterations"]) >= 2
-    cell = first_cell(lambda c: c["revision"] == "original")
+    cell = first_cell(lambda c: c["revision"] == baseline_rev)
     if not enough_samples:
         checks["inconsistent_window_withholds_ratio_and_fails"] = {
             "detected": True, "skipped": "repeat x iterations < 2, nothing to compare",
@@ -1685,7 +2116,7 @@ def run_offline_selfchecks(results, out_root):
 
     # 6: a correctness-only operation must never acquire a performance ratio, on
     #    the real collected data. This is a positive control on the actual
-    #    original-revision `compute_public_d1` edge case, which is expected to
+    #    baseline-revision `compute_public_d1` edge case, which is expected to
     #    fail its fixture check while every measured operation succeeds: the
     #    failing edge row must still be present with its raw observation, and it
     #    must have no ratio at all.
@@ -1700,7 +2131,7 @@ def run_offline_selfchecks(results, out_root):
     perf_without_ratio = [r for r in perf_rows if r["ratio"] is None]
     real_edge_failure = any(
         rec.get("op") == EDGE_OP and rec.get("ok") is False
-        for c in results["cells"] if c["revision"] == "original"
+        for c in results["cells"] if c["revision"] == baseline_rev
         for run in c["runs"] for rec in [run["ops"].get(EDGE_OP)] if rec)
     observed = [r for r in edge_rows if r["original_samples"] or r["opt03_samples"]]
     checks["correctness_only_op_never_gets_ratio"] = {
@@ -1714,15 +2145,26 @@ def run_offline_selfchecks(results, out_root):
     return checks
 
 
-def main(argv=None):
+def build_parser():
+    """Command line of the tool (kept separate so it can be tested offline)."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", default=str(DEFAULT_OUT))
-    parser.add_argument("--boards", default="microbit,mps2-an386")
-    parser.add_argument("--curves", default="secp256r1")
+    parser.add_argument("--boards", default=",".join(DEFAULT_BOARDS))
+    parser.add_argument("--curves", default="secp256r1",
+                        help="'all' or a comma list from %s" % ",".join(ALL_CURVES))
+    parser.add_argument("--curve-config", default="all", choices=list(CURVE_CONFIGS),
+                        help="'all' compiles every supported curve (the library "
+                             "default, as in every previously recorded cell); "
+                             "'single' compiles only the curve each cell measures, "
+                             "and the recorded cell identity says so")
     parser.add_argument("--profiles", default="O2-lib2,O3-lib4",
                         help="comma list from %s" % ",".join(PROFILES))
-    parser.add_argument("--revisions", default="original,opt03")
+    parser.add_argument("--revisions", default="original,opt03",
+                        help="comma list of revisions; pinned names: %s, plus any "
+                             "revision the frozen runner can resolve (a raw commit, "
+                             "or 'worktree' for the working tree)"
+                             % ",".join(sorted(REVISIONS)))
     parser.add_argument("--iterations", type=int, default=3)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=600.0)
@@ -1737,6 +2179,11 @@ def main(argv=None):
     parser.add_argument("--report-only", default=None, metavar="RESULTS_JSON",
                         help="regenerate the markdown report from an existing "
                              "results.json without running QEMU again")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.report_only:
@@ -1760,6 +2207,11 @@ def main(argv=None):
         log("failures   : %d invalid run(s); %d incomplete cell(s); %d non-reportable "
             "row(s)" % (len(gates["invalid_runs"]), len(gates["short_cells"]),
                         len(gates["gated_rows"])))
+        if gates["cell_set"]:
+            log("             cell set: %d problem(s)" % len(gates["cell_set"]))
+        if gates["config_identity"]:
+            log("             configuration identity: %d mislabelled cell(s)"
+                % len(gates["config_identity"]))
         if bad_selfchecks:
             log("             gating self-checks not detected: %s"
                 % ", ".join(bad_selfchecks))
@@ -1767,19 +2219,20 @@ def main(argv=None):
         log("report     : %s (from %s, no QEMU run)" % (args.write_doc, args.report_only))
         return 2 if gates_failed(gates) or bad_selfchecks else 0
 
-    boards = [b.strip() for b in args.boards.split(",") if b.strip()]
-    curves = [c.strip() for c in args.curves.split(",") if c.strip()]
-    if curves == ["all"]:
-        # Same set and order the frozen runner uses.
-        curves = ["secp160r1", "secp192r1", "secp224r1", "secp256r1", "secp256k1"]
-    profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
-    revisions = [r.strip() for r in args.revisions.split(",") if r.strip()]
+    boards = validate_axis("boards", [b.strip() for b in args.boards.split(",") if b.strip()])
+    curves = validate_axis("curves", expand_curves(args.curves))
+    profiles = validate_axis("profiles",
+                             [p.strip() for p in args.profiles.split(",") if p.strip()])
+    revisions = validate_axis("revisions",
+                              [r.strip() for r in args.revisions.split(",") if r.strip()])
     for p in profiles:
         if p not in PROFILES:
             raise SystemExit("unknown profile %r" % p)
-    for r in revisions:
-        if r not in REVISIONS:
-            raise SystemExit("unknown revision %r" % r)
+    if len(revisions) < 2:
+        # The tool compares one baseline against candidates; a single revision
+        # would produce a table whose every row has no counterpart.
+        raise SystemExit("setup error: at least two revisions are required "
+                         "(baseline,candidate[,...])")
 
     out_root = Path(args.out)
     if not out_root.is_absolute():
@@ -1788,9 +2241,18 @@ def main(argv=None):
 
     bench_qemu = load_bench_qemu()
 
+    for b in boards:
+        if b not in bench_qemu.BOARDS:
+            raise SystemExit("unknown board %r" % b)
+    # Revision tokens come from the pinned table or the frozen runner's own
+    # resolver; an unknown token fails before anything is exported or built.
+    rev_tokens = resolve_revision_tokens(revisions, bench_qemu)
+
     results = {
         "generated_by": "scripts/bench_qemu_instructions.py",
-        "revisions": {r: REVISIONS[r] for r in revisions},
+        "revisions": {r: rev_tokens[r] for r in revisions},
+        "out_root": str(out_root),
+        "report_doc": args.write_doc,
         "toolchain": {
             "cc": tool_version([CC, "--version"]),
             "nm": tool_version([NM, "--version"]),
@@ -1800,7 +2262,8 @@ def main(argv=None):
         },
         "matrix": {"boards": boards, "curves": curves, "profiles": profiles,
                    "revisions": revisions, "iterations": args.iterations,
-                   "repeat": args.repeat},
+                   "repeat": args.repeat,
+                   "curve_config": args.curve_config},
         "cells": [],
         "selftest": {},
         "controls": {},
@@ -1869,15 +2332,25 @@ def main(argv=None):
     src_root = out_root / "src"
     exports = {}
     for rev in revisions:
-        token = REVISIONS[rev]
+        token = rev_tokens[rev]
         meta = bench_qemu.export_revision(token, src_root / token)
         exports[rev] = meta
-        results["sources"] = results.get("sources", {})
-        results["sources"][rev] = {
+        entry = {
             "commit": token,
             "files": {k: v.get("sha256") for k, v in meta.get("files", {}).items()},
         }
-        log("export     : %-9s -> %s" % (rev, token[:12]))
+        # A worktree export is not a pinned commit: record what it really was
+        # (git HEAD plus the dirty library sources) so the identity of the
+        # measured source can never be mistaken for a fixed revision.
+        for key in ("kind", "git_head", "dirty", "dirty_sources"):
+            if meta.get(key) is not None:
+                entry[key] = meta[key]
+        results["sources"] = results.get("sources", {})
+        results["sources"][rev] = entry
+        log("export     : %-9s -> %s%s"
+            % (rev, token[:12] if token != "worktree" else "worktree",
+               " (dirty: %s)" % ", ".join(meta.get("dirty_sources") or [])
+               if meta.get("dirty_sources") else ""))
 
     # ---- firmware copy --------------------------------------------------- #
     fw_info = prepare_firmware(out_root)
@@ -1902,7 +2375,7 @@ def main(argv=None):
             for profile in profiles:
                 for rev in revisions:
                     run_cell(args, bench_qemu, spec, so, src_root, out_root,
-                             board, curve, profile, rev, results)
+                             board, curve, profile, rev, rev_tokens, results)
 
     summary = aggregate(results)
     results["summary"] = summary
@@ -1933,9 +2406,10 @@ def main(argv=None):
                 % (row["board"], row["curve"], row["profile"], row["op"],
                    "; ".join(row["gate_reasons"]) or "no data"))
             continue
-        log("result     : %-11s %-10s %-7s %-14s orig=%-12s opt03=%-12s ratio=%.3f (%+.1f%%)"
+        log("result     : %-11s %-10s %-7s %-14s %s=%-12s %s=%-12s ratio=%.3f (%+.1f%%)"
             % (row["board"], row["curve"], row["profile"], row["op"],
-               row["original_median"], row["opt03_median"],
+               revision_short(row["base_revision"]), row["original_median"],
+               revision_short(row["candidate_revision"]), row["opt03_median"],
                row["ratio"], row["delta_pct"]))
 
     # ---- exit-status gating --------------------------------------------- #
@@ -1947,6 +2421,15 @@ def main(argv=None):
     log("failures   : %d invalid run(s); %d incomplete cell(s); %d non-reportable "
         "row(s)" % (len(gates["invalid_runs"]), len(gates["short_cells"]),
                     len(gates["gated_rows"])))
+    if gates["cell_set"]:
+        log("             cell set: %d problem(s)" % len(gates["cell_set"]))
+        for problem in gates["cell_set"][:3]:
+            log("             - %s" % problem)
+    if gates["config_identity"]:
+        log("             configuration identity: %d mislabelled cell(s)"
+            % len(gates["config_identity"]))
+        for problem in gates["config_identity"][:3]:
+            log("             - %s" % problem)
     if gates["undetected_controls"]:
         log("             controls not detected: %s"
             % ", ".join(gates["undetected_controls"]))
