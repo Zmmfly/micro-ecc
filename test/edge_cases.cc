@@ -488,6 +488,17 @@ int SevenRng(uint8_t *destination, unsigned size) {
     return 1;
 }
 
+// A native-word p-1 coordinate blinding value, configured per test curve.
+// This is only for the public-key/ECDH fixture, not a signing nonce source.
+std::vector<uint8_t> g_prime_minus_one_rng_bytes;
+int PrimeMinusOneRng(uint8_t *destination, unsigned size) {
+    if (size != g_prime_minus_one_rng_bytes.size()) {
+        return 0;
+    }
+    std::memcpy(destination, g_prime_minus_one_rng_bytes.data(), size);
+    return 1;
+}
+
 unsigned g_fail_once_rng_calls = 0;
 unsigned g_fail_once_rng_failure_call = 1;
 
@@ -586,6 +597,96 @@ TEST(EdgeCases, Secp256r1GeneratorAndNegativeGeneratorVerifyK7E1) {
 #endif
 }
 
+TEST(EdgeCases, SecretMultiplicationWithPrimeMinusOneProjectiveZMatchesCryptoPP) {
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const unsigned words = uECC_curve_num_words(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const auto canonical_z = Encode(params.GetCurve().FieldSize() - 1,
+                                        words * sizeof(uECC_word_t));
+        std::vector<uECC_word_t> z(words);
+        uECC_vli_bytesToNative(z.data(), canonical_z.data(), canonical_z.size());
+        g_prime_minus_one_rng_bytes.resize(words * sizeof(uECC_word_t));
+        std::memcpy(g_prime_minus_one_rng_bytes.data(), z.data(),
+                    g_prime_minus_one_rng_bytes.size());
+        ScopedRng fixed_rng(&PrimeMinusOneRng);
+
+        for (const Integer &k : std::vector<Integer>{
+                 Integer(2), Integer(7), Integer(14), n - 14, n - 1}) {
+            const auto private_key = ApiInteger(k, order_bytes);
+            std::vector<uint8_t> public_key(2 * field_bytes), secret(field_bytes);
+            ASSERT_EQ(uECC_compute_public_key(private_key.data(), public_key.data(),
+                                              curve_case.curve), 1);
+            EXPECT_EQ(public_key, ApiPublicKeyBytes(params.ExponentiateBase(k), field_bytes));
+            for (const auto &peer : {params.GetSubgroupGenerator(),
+                                    params.GetCurve().Inverse(params.GetSubgroupGenerator())}) {
+                const auto peer_key = ApiPublicKeyBytes(peer, field_bytes);
+                ASSERT_EQ(uECC_shared_secret(peer_key.data(), private_key.data(),
+                                             secret.data(), curve_case.curve), 1);
+                EXPECT_EQ(secret, ApiInteger(params.GetCurve().Multiply(k, peer).x,
+                                             field_bytes));
+            }
+        }
+    }
+}
+
+// OPT11's p-Y negations require finite points on an odd-order, cofactor-one
+// curve; Y=0 is not such a point. Pin the domain using the independent curve
+// parameters and ensure invalid zero/noncanonical Y never reaches that path.
+// The fixed-window tests below exercise the top digit for every supported order;
+// keep their public bit-length bound explicit for the reciprocal window count.
+TEST(EdgeCases, FiniteNegationDomainRejectsZeroAndNoncanonicalY) {
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        ScopedRng fixed_rng(&SevenRng);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        const Integer n = params.GetSubgroupOrder();
+        const Integer p = params.GetCurve().FieldSize();
+        const auto &generator = params.GetSubgroupGenerator();
+        const unsigned order_bits = uECC_curve_num_n_bits(curve_case.curve);
+        const size_t order_bytes = uECC_curve_num_n_bytes(curve_case.curve);
+        const size_t field_bytes = uECC_curve_num_bytes(curve_case.curve);
+        ASSERT_EQ(params.GetCofactor(), Integer::One());
+        ASSERT_TRUE(n.IsOdd());
+        ASSERT_EQ(n.BitCount(), order_bits);
+        ASSERT_LE(order_bits, 256u);
+        ASSERT_NE(generator.y, Integer::Zero());
+
+        const Integer e = Integer::One();
+        const auto hash = EncodeBits2IntInput(e, order_bits, order_bytes);
+        auto signature = CryptoPPSignature(params, Integer::One(), e, Integer(7));
+        if (signature.s > n / 2) {
+            signature.s = n - signature.s;
+        }
+        ASSERT_TRUE(CryptoPPVerify(params, generator, e, signature));
+        const auto raw = RawSignature(signature, field_bytes);
+        const auto private_key = ApiInteger(Integer::One(), order_bytes);
+        const auto valid_public = ApiPublicKeyBytes(generator, field_bytes);
+        ASSERT_EQ(uECC_verify(valid_public.data(), hash.data(), hash.size(),
+                              raw.data(), curve_case.curve), 1);
+
+        for (const Integer &bad_y : {Integer::Zero(), p, p + 1}) {
+            const ECP::Point invalid(generator.x, bad_y);
+            ASSERT_FALSE(params.GetCurve().VerifyPoint(invalid));
+            CanaryBuffer public_key(2 * field_bytes);
+            public_key.Assign(ApiPublicKeyBytes(invalid, field_bytes));
+            CanaryBuffer secret(field_bytes);
+            EXPECT_EQ(uECC_valid_public_key(public_key.data(), curve_case.curve), 0);
+            EXPECT_EQ(uECC_verify(public_key.data(), hash.data(), hash.size(),
+                                  raw.data(), curve_case.curve), 0);
+            EXPECT_EQ(uECC_shared_secret(public_key.data(), private_key.data(),
+                                         secret.data(), curve_case.curve), 0);
+            public_key.ExpectCanaries();
+            secret.ExpectCanaries();
+        }
+    }
+}
+
 TEST(EdgeCases, ExternalCryptoPPSignaturesCoverExtremeKeysAndNonces) {
     for (const CurveCase &curve_case : EnabledCurves()) {
         SCOPED_TRACE(curve_case.name);
@@ -628,6 +729,47 @@ TEST(EdgeCases, ExternalCryptoPPSignaturesCoverExtremeKeysAndNonces) {
                                       raw.data(), curve_case.curve),
                           1)
                     << "d index=" << di << " k index=" << ki;
+            }
+        }
+    }
+}
+
+TEST(EdgeCases, VliReductionAcrossProductHalvesMatchesCryptoPP) {
+    for (const CurveCase &curve_case : EnabledCurves()) {
+        SCOPED_TRACE(curve_case.name);
+        DL_GroupParameters_EC<ECP> params;
+        params.Initialize(curve_case.oid);
+        for (bool use_order : {false, true}) {
+            SCOPED_TRACE(use_order ? "order modulus" : "field modulus");
+            const unsigned words = use_order ? uECC_curve_num_n_words(curve_case.curve)
+                                             : uECC_curve_num_words(curve_case.curve);
+            const uECC_word_t *mod = use_order ? uECC_curve_n(curve_case.curve)
+                                               : uECC_curve_p(curve_case.curve);
+            const Integer modulus = use_order ? params.GetSubgroupOrder()
+                                               : params.GetCurve().FieldSize();
+            const unsigned half_bits = words * sizeof(uECC_word_t) * 8;
+            const Integer half = Integer::Power2(half_bits);
+            const Integer limit = Integer::Power2(2 * half_bits);
+            ASSERT_EQ(DecodeNativeVli(mod, words), modulus);
+            const std::vector<Integer> products = {
+                Integer::Zero(), Integer::One(), modulus - 1, modulus, modulus + 1,
+                half - 1, half, half + 1, half + modulus - 1,
+                limit / 2, limit - 1, modulus * modulus - 1};
+            for (size_t i = 0; i < products.size(); ++i) {
+                SCOPED_TRACE(i);
+                ASSERT_GE(products[i], Integer::Zero());
+                ASSERT_LT(products[i], limit);
+                const auto bytes = Encode(products[i], 2 * words * sizeof(uECC_word_t));
+                const uECC_word_t canary = static_cast<uECC_word_t>(0xA5);
+                std::vector<uECC_word_t> product(2 * words + 2, canary);
+                std::vector<uECC_word_t> result(words + 2, canary);
+                uECC_vli_bytesToNative(product.data() + 1, bytes.data(), bytes.size());
+                uECC_vli_mmod(result.data() + 1, product.data() + 1, mod, words);
+                EXPECT_EQ(DecodeNativeVli(result.data() + 1, words), products[i] % modulus);
+                EXPECT_EQ(product.front(), canary);
+                EXPECT_EQ(product.back(), canary);
+                EXPECT_EQ(result.front(), canary);
+                EXPECT_EQ(result.back(), canary);
             }
         }
     }

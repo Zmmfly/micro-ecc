@@ -270,7 +270,21 @@ For the OPT07-versus-OPT06 incremental results, proofs and resource trade-offs,
 see the [OPT07 report](docs/performance-opt07.md). Earlier rounds are retained in
 the historical appendix below; their range endpoints must not be combined.
 
-## Optimization status: paused (diminishing returns)
+## OPT11: P-256-focused resource refinement
+
+OPT11 resumes from `93ff395` for the P-256-only footprint. With ARM GCC 14.2.1,
+`-Os`, library level 2 and Word4, retained library ROM falls by **128 B / 146 B**
+on M0/M4, and the complete benchmark image falls by **636 B / 196 B**. Signing
+stack is unchanged; verification uses **32 B less**. Sign/verify virtual ticks
+and direct guest instruction counts also decrease. These are not silicon cycles
+or worst-case stack bounds. Flash is still above the compatibility-only
+`4d2f412` baseline, and the wider matrix has small, explicitly recorded
+regressions. See the [OPT11 report](docs/resource-opt11.md) for the exact source
+identity, configurations, validation, trade-offs and reproducible commands.
+
+## OPT10 pause decision (historical)
+
+The following records the earlier pause decision, not the current branch status.
 
 The resource rounds OPT08 (`3753768`), OPT09 (`8ad3953`) and OPT10 (`c7e9e83`)
 on top of OPT07 are complete. As of OPT10, **further optimization in this

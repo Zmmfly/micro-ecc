@@ -367,8 +367,10 @@ uECC_VLI_API void uECC_vli_rshift1(uECC_word_t *vli, wordcount_t num_words) {
     uECC_word_t carry = 0;
 
     vli += num_words;
-    while (vli-- > end) {
-        uECC_word_t temp = *vli;
+    while (vli > end) {
+        uECC_word_t temp;
+        --vli; /* Never form a pointer before the first word at loop exit. */
+        temp = *vli;
         *vli = (temp >> 1) | carry;
         carry = temp << (uECC_WORD_BITS - 1);
     }
@@ -646,9 +648,17 @@ uECC_VLI_API void uECC_vli_mmod(uECC_word_t *result,
             v[1 - index][i] = diff;
         }
         index = !(index ^ borrow); /* Swap the index if there was no borrow */
+#if !asm_rshift1
+        /* The generic loop can shift the complete 2N-word array, carrying
+           across its midpoint without a second call or explicit splice. */
+        uECC_vli_rshift1(mod_multiple, 2 * num_words);
+#else
+        /* Fixed-unroll assembly (notably AVR) supports only one VLI's width.
+           Keep both calls within that limit and splice the middle carry. */
         uECC_vli_rshift1(mod_multiple, num_words);
         mod_multiple[num_words - 1] |= mod_multiple[num_words] << (uECC_WORD_BITS - 1);
         uECC_vli_rshift1(mod_multiple + num_words, num_words);
+#endif
     }
     uECC_vli_set(result, v[index], num_words);
 }
@@ -921,7 +931,8 @@ static void vli_select(uECC_word_t *out, const uECC_word_t *a,
    attribute is GCC-specific and a compiler without it keeps its own unroll
    choice and the same results. */
 uECC_NOINLINE
-#if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER) && \
+        !defined(__OPTIMIZE_SIZE__)
 __attribute__((optimize("O2")))
 #endif
 static void jacobian_select(JacobianPoint *out, const JacobianPoint *a,
@@ -940,7 +951,8 @@ static void jacobian_select(JacobianPoint *out, const JacobianPoint *a,
    build and the verify early-out); one loop over the point's three arrays
    copies the same words with no mask involved. */
 uECC_NOINLINE
-#if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER) && \
+        !defined(__OPTIMIZE_SIZE__)
 __attribute__((optimize("O2")))
 #endif
 static void jacobian_copy(JacobianPoint *out, const JacobianPoint *p, uECC_Curve curve) {
@@ -1053,7 +1065,8 @@ static void jacobian_add_mixed_core(JacobianPoint *out, const JacobianPoint *p,
                                     uECC_word_t neg_q, uECC_Curve curve) {
     JacobianPoint doubled;
     uECC_word_t h[uECC_MAX_WORDS], r[uECC_MAX_WORDS];
-    uECC_word_t t3[uECC_MAX_WORDS], t4[uECC_MAX_WORDS], t5[uECC_MAX_WORDS];
+    uECC_word_t t3[uECC_MAX_WORDS], t4[uECC_MAX_WORDS];
+    uECC_word_t same = 0;
     wordcount_t nw = curve->num_words;
 
     /* Public mode: q is public, so the exceptional inputs may be taken by an
@@ -1074,8 +1087,9 @@ static void jacobian_add_mixed_core(JacobianPoint *out, const JacobianPoint *p,
             uECC_vli_clear(out->z, nw);
             out->z[0] = 1;
             if (neg_q) {
-                uECC_vli_clear(t3, nw);
-                vli_modSub_field(out->y, t3, out->y, curve);
+                /* q is finite on an odd-prime-order, cofactor-one curve:
+                   its canonical y is nonzero, so p-y is already reduced. */
+                uECC_vli_sub(out->y, curve->p, out->y, nw);
             }
             return;
         }
@@ -1086,10 +1100,10 @@ static void jacobian_add_mixed_core(JacobianPoint *out, const JacobianPoint *p,
     uECC_vli_modMult_fast(t3, h, p->z, curve);
     uECC_vli_modMult_fast(t4, qy, t3, curve);          /* S2 */
     if (neg_q) {
-        /* -q shares q's x and negates y, so only S2 changes. t3 is dead once it
-           has produced Z1^3 above and is recomputed below. */
-        uECC_vli_clear(t3, nw);
-        vli_modSub_field(t4, t3, t4, curve);
+        /* Only public mode passes neg_q != 0, after rejecting q=infinity and
+           returning for p=infinity. Thus q.y and Z1 are nonzero field elements,
+           so S2=q.y*Z1^3 is nonzero and p-S2 is its canonical negation. */
+        uECC_vli_sub(t4, curve->p, t4, nw);
     }
     vli_modSub_field(h, r, p->x, curve);         /* H */
     vli_modSub_field(r, t4, p->y, curve);        /* R */
@@ -1102,27 +1116,37 @@ static void jacobian_add_mixed_core(JacobianPoint *out, const JacobianPoint *p,
         return;
     }
 
-    uECC_vli_modSquare_fast(t3, r, curve);
-    uECC_vli_modSquare_fast(t4, h, curve);
-    uECC_vli_modMult_fast(t5, p->x, t4, curve);        /* X1*H^2 */
-    uECC_vli_modMult_fast(t4, t4, h, curve);           /* H^3 */
-    vli_modSub_field(t3, t3, t4, curve);
-    vli_modSub_field(out->x, t3, t5, curve);
-    vli_modSub_field(out->x, out->x, t5, curve);
-    vli_modSub_field(t3, t5, out->x, curve);
-    uECC_vli_modMult_fast(t3, r, t3, curve);
-    uECC_vli_modMult_fast(t4, p->y, t4, curve);
-    vli_modSub_field(out->y, t3, t4, curve);
-    uECC_vli_modMult_fast(out->z, h, p->z, curve);
+    /* Capture full-mode equality before h is reused for S1*H^3. Preserve the
+       original reduced H/R test rather than comparing field representations.
+       Public mode already handled equality without writing out. */
+    if (policy == mixed_full) {
+        same = uECC_vli_isZero(h, nw) & uECC_vli_isZero(r, nw);
+    }
+
+    /* Each p coordinate is consumed before a possibly aliased out overwrites
+       it: Z1 here, U1 in the t4 product, and S1 in the h product. Reusing dead
+       H and S2 storage removes the fifth scratch array without a new frame. */
+    uECC_vli_modMult_fast(out->z, h, p->z, curve);     /* Z3 = H*Z1 */
+    uECC_vli_modSquare_fast(t3, h, curve);             /* H^2 */
+    uECC_vli_modMult_fast(t4, p->x, t3, curve);        /* U1*H^2 (S2 dead) */
+    uECC_vli_modMult_fast(t3, t3, h, curve);           /* H^3; H dead */
+    uECC_vli_modMult_fast(h, p->y, t3, curve);         /* h = S1*H^3 */
+    uECC_vli_modSquare_fast(out->x, r, curve);         /* R^2 */
+    vli_modSub_field(out->x, out->x, t3, curve);       /* R^2 - H^3 */
+    vli_modSub_field(out->x, out->x, t4, curve);
+    vli_modSub_field(out->x, out->x, t4, curve);       /* X3 */
+    vli_modSub_field(t4, t4, out->x, curve);           /* U1*H^2 - X3 */
+    uECC_vli_modMult_fast(t4, r, t4, curve);           /* R*(U1*H^2 - X3) */
+    vli_modSub_field(out->y, t4, h, curve);            /* Y3 */
 
     /* H=0 already gives Z3=0, the internal infinity representation; its X/Y
        need not be zero. All consumers test Z, and affine export masks X/Y.
        Equal points alone require replacing that infinity with doubling, and
        public mode has already returned for that case above. */
     if (policy == mixed_full) {
-        /* H/R are unchanged by the formula. Bounded inputs cannot be equal, so
-           only full mode keeps the unconditional candidate and mask. */
-        uECC_word_t same = uECC_vli_isZero(h, nw) & uECC_vli_isZero(r, nw);
+        /* H/R were captured before their scratch was reused. Bounded inputs
+           cannot be equal, so only full mode keeps the unconditional candidate
+           and mask; out is distinct from p in this mode. */
         jacobian_double(&doubled, p, curve);
         jacobian_select(out, out, &doubled, same, curve);
     }
@@ -1265,8 +1289,8 @@ static void EccPoint_mult(uECC_word_t *result, const uECC_word_t *point,
    of branching on it.
    Four VLI scratch arrays (a..d) suffice by reusing p's coordinates after
    their original values are consumed. Each selected q coordinate goes directly
-   into scratch; no separate selected-point array is needed. The final X3 copy
-   must follow the last use of the intermediate U1*H^2-X3 held in p.x.
+   into scratch; no separate selected-point array is needed. U1's last use is
+   the U1*H^2 product in d, so X3 can be built in p.x without a final copy.
    No exceptional-argument handling is performed: every caller proves that p
    and the selected q are neither equal nor opposite before the final window,
    and only the final window repairs the equal pair. H=0 produces the Z=0
@@ -1288,8 +1312,8 @@ static void EccPoint_mult(uECC_word_t *result, const uECC_word_t *point,
     __declspec(noinline)
 #endif
 static void jacobian_add_window3(JacobianPoint *p, const JacobianPoint *table,
-                                 wordcount_t count, uECC_word_t index,
-                                 uECC_word_t neg_q, uECC_Curve curve) {
+                                 uECC_Curve curve, wordcount_t count,
+                                 uECC_word_t index, uECC_word_t neg_q) {
     uECC_word_t a[uECC_MAX_WORDS], b[uECC_MAX_WORDS];
     uECC_word_t c[uECC_MAX_WORDS], d[uECC_MAX_WORDS];
     wordcount_t nw = curve->num_words;
@@ -1322,8 +1346,9 @@ static void jacobian_add_window3(JacobianPoint *p, const JacobianPoint *table,
         vli_select(a, a, table[t].y, eq, nw);
     }
     uECC_vli_modMult_fast(b, b, d, curve);               /* b = U2; backup dead */
-    uECC_vli_clear(d, nw);
-    vli_modSub_field(d, d, a, curve);                    /* d = -Y2 */
+    /* Each table entry is finite with nonzero canonical Y on the supported
+       odd-prime-order curves; p-Y2 is reduced without a zero/modSub pair. */
+    uECC_vli_sub(d, curve->p, a, nw);                    /* d = -Y2 */
     vli_select(a, a, d, neg_q, nw);                      /* a = neg_q ? -Y2 : Y2 */
     uECC_vli_modMult_fast(a, a, c, curve);               /* a = S2; Z1^3 dead */
     /* 6. b = H = U2-U1, a = R = S2-S1, p.z = Z3, c = H^2. */
@@ -1331,19 +1356,20 @@ static void jacobian_add_window3(JacobianPoint *p, const JacobianPoint *table,
     vli_modSub_field(a, a, p->y, curve);
     uECC_vli_modMult_fast(p->z, p->z, b, curve);
     uECC_vli_modSquare_fast(c, b, curve);
-    /* 7. p.x = U1*H^2, c = H^3 (H dead), d = X3. */
-    uECC_vli_modMult_fast(p->x, p->x, c, curve);
-    uECC_vli_modMult_fast(c, c, b, curve);
-    uECC_vli_modSquare_fast(d, a, curve);                /* d = R^2 */
-    vli_modSub_field(d, d, c, curve);                    /* d = R^2-H^3 */
-    vli_modSub_field(d, d, p->x, curve);
-    vli_modSub_field(d, d, p->x, curve);                 /* d = X3 */
-    /* 8. Y3 = R*(U1*H^2 - X3) - S1*H^3, then X3 is copied in last. */
-    vli_modSub_field(p->x, p->x, d, curve);              /* p.x = U1*H^2 - X3 */
-    uECC_vli_modMult_fast(a, a, p->x, curve);
-    uECC_vli_modMult_fast(p->y, p->y, c, curve);         /* p.y = S1*H^3 */
-    vli_modSub_field(p->y, a, p->y, curve);              /* p.y = Y3 */
-    uECC_vli_set(p->x, d, nw);                           /* p.x = X3 */
+    /* 7. d = U1*H^2 (U1 dead), c = H^3 (H dead), b = S1*H^3.
+       Reuse dead H storage for the Y3 term before overwriting p's coordinates. */
+    uECC_vli_modMult_fast(d, p->x, c, curve);            /* d = U1*H^2 */
+    uECC_vli_modMult_fast(c, c, b, curve);               /* c = H^3 */
+    uECC_vli_modMult_fast(b, p->y, c, curve);            /* b = S1*H^3 */
+    /* 8. X3 is built directly in p.x; d keeps U1*H^2 alive for Y3. */
+    uECC_vli_modSquare_fast(p->x, a, curve);             /* p.x = R^2 */
+    vli_modSub_field(p->x, p->x, c, curve);              /* p.x = R^2-H^3 */
+    vli_modSub_field(p->x, p->x, d, curve);
+    vli_modSub_field(p->x, p->x, d, curve);              /* p.x = X3 */
+    /* 9. Y3 = R*(U1*H^2 - X3) - S1*H^3, with R still in a. */
+    vli_modSub_field(d, d, p->x, curve);                 /* d = U1*H^2 - X3 */
+    uECC_vli_modMult_fast(a, a, d, curve);
+    vli_modSub_field(p->y, a, b, curve);                /* p.y = Y3 */
 }
 
 /* Signed-odd radix-8 fixed-window scalar multiplication for validated private
@@ -1377,7 +1403,12 @@ static void EccPoint_mult_window3(uECC_word_t *result, const uECC_word_t *point,
     uECC_word_t negate_result;
     wordcount_t nw = curve->num_words;
     wordcount_t nnw = BITS_TO_WORDS(curve->num_n_bits);
-    bitcount_t w = (bitcount_t)((curve->num_n_bits + 2) / 3);
+    /* ceil(bits/3), without pulling a division runtime into small MCU builds.
+       All supported orders have at most 256 bits. For x=bits+2=3q+r <= 258,
+       171*x = 512*q + q + 171*r, with 0 <= q+171*r < 512. The product is
+       at most 44118, so it also fits a 16-bit unsigned int. The explicit
+       uint16_t intermediate keeps this public counter computation narrow. */
+    bitcount_t w = (bitcount_t)((uint16_t)((curve->num_n_bits + 2) * 171u) >> 9);
     bitcount_t j;
     wordcount_t t;
 
@@ -1389,11 +1420,11 @@ static void EccPoint_mult_window3(uECC_word_t *result, const uECC_word_t *point,
     jacobian_from_affine(&table[0], point, initial_Z, curve);
     jacobian_double(&r, &table[0], curve);                      /* r = 2P */
     jacobian_copy(&table[1], &r, curve);                        /* table[1] = 2P */
-    jacobian_add_window3(&table[1], &table[0], 1, 0, 0, curve); /* table[1] = 3P */
+    jacobian_add_window3(&table[1], &table[0], curve, 1, 0, 0); /* table[1] = 3P */
     jacobian_copy(&table[2], &table[1], curve);                 /* table[2] = 3P */
-    jacobian_add_window3(&table[2], &r, 1, 0, 0, curve);        /* table[2] = 5P */
+    jacobian_add_window3(&table[2], &r, curve, 1, 0, 0);        /* table[2] = 5P */
     jacobian_copy(&table[3], &table[2], curve);                 /* table[3] = 5P */
-    jacobian_add_window3(&table[3], &r, 1, 0, 0, curve);        /* table[3] = 7P */
+    jacobian_add_window3(&table[3], &r, curve, 1, 0, 0);        /* table[3] = 7P */
     jacobian_copy(&r, &table[0], curve);                        /* r = K_w P = P */
 
     /* K = k when k is odd, else n - k (n is odd); K is odd with 0 < K < n. The
@@ -1427,10 +1458,16 @@ static void EccPoint_mult_window3(uECC_word_t *result, const uECC_word_t *point,
         /* Only finite multiples of P are doubled here, so the raw curve
            doubling is equivalent to jacobian_double and needs no infinity
            select. The schedule is fixed; no window is skipped. */
-        curve->double_jacobian(r.x, r.y, r.z, curve);
-        curve->double_jacobian(r.x, r.y, r.z, curve);
-        curve->double_jacobian(r.x, r.y, r.z, curve);
-        jacobian_add_window3(&r, table, 4, index, neg_q, curve);
+        {
+            /* The immutable curve uses the same doubling function throughout
+               this fixed three-call window; load the pointer only once. */
+            void (*double_jacobian)(uECC_word_t *, uECC_word_t *, uECC_word_t *,
+                                    uECC_Curve) = curve->double_jacobian;
+            double_jacobian(r.x, r.y, r.z, curve);
+            double_jacobian(r.x, r.y, r.z, curve);
+            double_jacobian(r.x, r.y, r.z, curve);
+        }
+        jacobian_add_window3(&r, table, curve, 4, index, neg_q);
         if (j == 0) {
             /* Final window: the only place where the accumulator and the
                selected point may be equal, which needs K = n-2|d_j|, i.e. one
@@ -1446,17 +1483,17 @@ static void EccPoint_mult_window3(uECC_word_t *result, const uECC_word_t *point,
                 jacobian_select(&table[0], &table[0], &table[t],
                                 vli_equal_flag((uECC_word_t)t, index), curve);
             }
-            uECC_vli_clear(table[1].x, nw);
-            vli_modSub_field(table[1].x, table[1].x, table[0].y, curve);
+            /* The selected table point is finite, so its Y is nonzero. */
+            uECC_vli_sub(table[1].x, curve->p, table[0].y, nw);
             vli_select(table[0].y, table[0].y, table[1].x, neg_q, nw);
             curve->double_jacobian(table[0].x, table[0].y, table[0].z, curve);
             jacobian_select(&r, &r, &table[0], uECC_vli_isZero(r.z, nw), curve);
         }
     }
     /* For even k the accumulator is (n - k)P = -kP: negate Y with a mask.
-       table[0].y is dead at this point and is reused as scratch. */
-    uECC_vli_clear(table[0].y, nw);
-    vli_modSub_field(table[0].y, table[0].y, r.y, curve);
+       The repaired accumulator is finite, so its Y is nonzero. table[0].y
+       is dead at this point and is reused as scratch. */
+    uECC_vli_sub(table[0].y, curve->p, r.y, nw);
     vli_select(r.y, r.y, table[0].y, negate_result, nw);
     jacobian_to_affine(result, &r, curve);
 }
@@ -1569,6 +1606,14 @@ static void vli_to_api(uint8_t *bytes, unsigned size, const uECC_word_t *native)
 #endif
 }
 
+/* Export a packed native affine point, not a JacobianPoint with MAX_WORDS
+   coordinate strides. Keep this cold two-coordinate conversion shared. */
+uECC_NOINLINE
+static void point_to_api(uint8_t *public_key, const uECC_word_t *point, uECC_Curve curve) {
+    vli_to_api(public_key, curve->num_bytes, point);
+    vli_to_api(public_key + curve->num_bytes, curve->num_bytes, point + curve->num_words);
+}
+
 uECC_VLI_API int uECC_valid_point(const uECC_word_t *point, uECC_Curve curve);
 
 static int vli_valid_private(const uECC_word_t *key, uECC_Curve curve) {
@@ -1585,8 +1630,7 @@ int uECC_make_key(uint8_t *public_key, uint8_t *private_key, uECC_Curve curve) {
         }
         if (EccPoint_compute_public_key(pub, priv, curve)) {
             vli_to_api(private_key, BITS_TO_BYTES(curve->num_n_bits), priv);
-            vli_to_api(public_key, curve->num_bytes, pub);
-            vli_to_api(public_key + curve->num_bytes, curve->num_bytes, pub + curve->num_words);
+            point_to_api(public_key, pub, curve);
             return 1;
         }
     }
@@ -1639,8 +1683,7 @@ void uECC_decompress(const uint8_t *compressed, uint8_t *public_key, uECC_Curve 
     if ((y[0] & 0x01) != (compressed[0] & 0x01)) {
         uECC_vli_sub(y, curve->p, y, curve->num_words);
     }
-    vli_to_api(public_key, curve->num_bytes, point);
-    vli_to_api(public_key + curve->num_bytes, curve->num_bytes, y);
+    point_to_api(public_key, point, curve);
 }
 
 #endif /* uECC_SUPPORT_COMPRESSED_POINT */
@@ -1681,8 +1724,7 @@ int uECC_compute_public_key(const uint8_t *private_key, uint8_t *public_key, uEC
     if (!vli_valid_private(priv, curve) || !EccPoint_compute_public_key(pub, priv, curve)) {
         return 0;
     }
-    vli_to_api(public_key, curve->num_bytes, pub);
-    vli_to_api(public_key + curve->num_bytes, curve->num_bytes, pub + curve->num_words);
+    point_to_api(public_key, pub, curve);
     return 1;
 }
 
